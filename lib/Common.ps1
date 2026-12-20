@@ -83,6 +83,8 @@ function Invoke-ProcessWithTimeout {
   if ($TimeoutSec -gt 0) { $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec) }
   $timedOut = $false
   $lastProgress = [DateTime]::UtcNow
+  $exitSeen = $null
+  $drainCapSec = 5   # hoechstens so lange nach Prozessende noch auf Ausgabe warten
 
   while ($true) {
     $progress = $false
@@ -103,10 +105,14 @@ function Invoke-ProcessWithTimeout {
 
     $bothDone = $streams[0].Done -and $streams[1].Done
     if ($p.HasExited) {
-      # Prozess fertig: Rest der Ausgabe abholen. Haelt ein Enkelprozess die Pipe offen, nach 1 s Ruhe aufgeben.
-      if ($bothDone -or (($now - $lastProgress).TotalSeconds -gt 1)) { break }
-    }
-    if ($null -ne $deadline -and $now -gt $deadline -and -not $p.HasExited) {
+      # Prozess fertig: Rest der Ausgabe bis EOF abholen. Die Wartezeit beginnt erst ab dem beobachteten Ende
+      # ($exitSeen), nicht ab der letzten Ausgabezeile. Haelt ein Enkelprozess die Pipe offen, geben wir nach
+      # 1 s Ruhe (seit Ende bzw. letzter Zeile) auf, spaetestens aber nach $drainCapSec Sekunden seit Ende.
+      if ($null -eq $exitSeen) { $exitSeen = $now }
+      $quietSince = if ($lastProgress -gt $exitSeen) { $lastProgress } else { $exitSeen }
+      if ($bothDone -or (($now - $quietSince).TotalSeconds -gt 1) -or (($now - $exitSeen).TotalSeconds -gt $drainCapSec)) { break }
+      if ($null -ne $deadline -and $now -gt $deadline) { break }   # Timeout gilt auch nach dem Prozessende
+    } elseif ($null -ne $deadline -and $now -gt $deadline) {
       $timedOut = $true
       try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
       try { if (-not $p.HasExited) { $p.Kill() } } catch { }

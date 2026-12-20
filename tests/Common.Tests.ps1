@@ -81,6 +81,21 @@ Describe 'Invoke-ProcessWithTimeout' {
     Start-Sleep -Milliseconds 500
     @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { $_.CommandLine -match '-n 47 ' }).Count | Should Be 0
   }
+  It 'verliert die letzte Zeile nicht, wenn der Prozess >1 s still war und dann Fehlertext schreibt und endet' {
+    $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Start-Sleep -Seconds 2; [Console]::Error.WriteLine(''LETZTE-FEHLERZEILE''); exit 5"' -TimeoutSec 30
+    $r.ExitCode | Should Be 5
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'LETZTE-FEHLERZEILE'
+  }
+  It 'haengt nicht, wenn ein Enkelprozess nach Prozessende die Pipe offen haelt und weiterschreibt' {
+    # cmd endet sofort; das per 'start /b' gestartete powershell erbt die Pipes und schreibt noch ~15 s
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c start /b powershell.exe -NoProfile -Command "1..15 | ForEach-Object { Write-Output tick; Start-Sleep -Seconds 1 }"' -TimeoutSec 60
+    $sw.Stop()
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Be 0
+    ($sw.Elapsed.TotalSeconds -lt 12) | Should Be $true
+  }
   It 'wirft nicht bei nicht vorhandener Datei, sondern meldet Fehler' {
     $r = Invoke-ProcessWithTimeout -FilePath 'C:\gibt\es\nicht.exe' -Arguments '' -TimeoutSec 5
     $r.TimedOut | Should Be $false
