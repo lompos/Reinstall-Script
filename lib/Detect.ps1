@@ -1,11 +1,55 @@
 ﻿# Detect.ps1 - Inventar, "schon installiert?", "Installer läuft gerade?"
 # Wird per Dot-Sourcing geladen. Windows PowerShell 5.1. Eigenständig (keine Abhängigkeit zu Common.ps1).
 
+function Invoke-ToolWithTimeout {
+    # Startet ein Programm per System.Diagnostics.Process, liest stdout/stderr asynchron (kein Deadlock)
+    # und beendet bei Zeitüberschreitung den ganzen Prozessbaum. Liefert @{ TimedOut; ExitCode; StdOut }.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string]$Arguments = '',
+        [int]$TimeoutSec = 120
+    )
+
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName               = $FilePath
+    $psi.Arguments              = $Arguments
+    $psi.UseShellExecute        = $false
+    $psi.CreateNoWindow         = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $proc = New-Object Diagnostics.Process
+    $proc.StartInfo = $psi
+    $result = [pscustomobject]@{ TimedOut = $false; ExitCode = $null; StdOut = '' }
+    try {
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if ($proc.WaitForExit([int]([Math]::Max(1, $TimeoutSec) * 1000))) {
+            $proc.WaitForExit()   # wartet, bis die Ausgabe-Streams vollständig sind
+            $result.ExitCode = $proc.ExitCode
+            [void]$outTask.Wait(5000)
+            if ($outTask.IsCompleted) { $result.StdOut = [string]$outTask.Result }
+        } else {
+            $result.TimedOut = $true
+            try { & "$env:WINDIR\System32\taskkill.exe" /T /F /PID $proc.Id 2>&1 | Out-Null } catch { }
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+        }
+    } catch {
+        $result.TimedOut = $false
+        $result.ExitCode = $null
+    } finally {
+        $proc.Dispose()
+    }
+    $result
+}
+
 function Get-InstalledInventory {
     [CmdletBinding()]
     param(
         [AllowNull()][AllowEmptyString()][string]$WingetPath,
-        [AllowNull()][AllowEmptyString()][string]$ChocoPath
+        [AllowNull()][AllowEmptyString()][string]$ChocoPath,
+        [ValidateRange(1, 3600)][int]$ToolTimeoutSec = 120
     )
 
     $wingetIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -17,8 +61,8 @@ function Get-InstalledInventory {
     if (-not [string]::IsNullOrWhiteSpace($WingetPath) -and (Test-Path -LiteralPath $WingetPath -PathType Leaf)) {
         $tmp = Join-Path $env:TEMP ('winget_export_' + [guid]::NewGuid().ToString('N') + '.json')
         try {
-            & $WingetPath export -o $tmp --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
-            if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            $r = Invoke-ToolWithTimeout -FilePath $WingetPath -Arguments ('export -o "{0}" --accept-source-agreements --disable-interactivity' -f $tmp) -TimeoutSec $ToolTimeoutSec
+            if (-not $r.TimedOut -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
                 $json = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($src in @($json.Sources)) {
                     foreach ($pkg in @($src.Packages)) {
@@ -61,11 +105,13 @@ function Get-InstalledInventory {
     # --- Chocolatey ---
     if (-not [string]::IsNullOrWhiteSpace($ChocoPath) -and (Test-Path -LiteralPath $ChocoPath -PathType Leaf)) {
         try {
-            $listArgs = @('list', '--limit-output')
+            $listArgs = 'list --limit-output'
             # Choco 1.x listet ohne -l die Online-Quelle; ab 2.0 ist lokal Standard.
-            $ver = (& $ChocoPath --version 2>$null | Select-Object -First 1)
-            if ($ver -match '^\s*(\d+)\.' -and [int]$Matches[1] -lt 2) { $listArgs += '-l' }
-            foreach ($line in @(& $ChocoPath @listArgs 2>$null)) {
+            $v = Invoke-ToolWithTimeout -FilePath $ChocoPath -Arguments '--version' -TimeoutSec $ToolTimeoutSec
+            if (-not $v.TimedOut -and $v.StdOut -match '^\s*(\d+)\.' -and [int]$Matches[1] -lt 2) { $listArgs += ' -l' }
+            $lr = Invoke-ToolWithTimeout -FilePath $ChocoPath -Arguments $listArgs -TimeoutSec $ToolTimeoutSec
+            $lines = if ($lr.TimedOut) { @() } else { @($lr.StdOut -split '\r?\n') }
+            foreach ($line in $lines) {
                 $s = [string]$line
                 if ($s -match '^([^|\s]+)\|') { [void]$chocoIds.Add($Matches[1]) }
             }
@@ -108,8 +154,12 @@ function Test-ProgramInstalled {
 
 function Get-InstallerProcessName {
     # Namen laufender Installer-Prozesse (winget, choco, *setup*, *install*) ohne eigenen Prozess und dessen Kinder.
+    # -Process: optional vorgegebene Prozessliste (Objekte mit Id/ProcessName), v. a. für Tests.
     [CmdletBinding()]
-    param()
+    param($Process = $null)
+
+    # Dauerhaft residente Systemprozesse, die den Windows Installer nicht für uns blockieren.
+    $ignore = @('TrustedInstaller', 'TiWorker', 'InstallAgent', 'InstallAgentUserBroker')
 
     $exclude = New-Object 'Collections.Generic.HashSet[int]'
     [void]$exclude.Add([int]$PID)
@@ -134,9 +184,11 @@ function Get-InstallerProcessName {
     } catch { }
 
     $names = New-Object 'Collections.Generic.List[string]'
-    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+    if ($null -eq $Process) { $Process = @(Get-Process -ErrorAction SilentlyContinue) }
+    foreach ($proc in @($Process)) {
         if ($exclude.Contains([int]$proc.Id)) { continue }
         $n = [string]$proc.ProcessName
+        if ($ignore -contains $n) { continue }
         if ($n -ieq 'winget' -or $n -ieq 'choco' -or $n -like '*setup*' -or $n -like '*install*') {
             if (-not $names.Contains($n)) { $names.Add($n) }
         }

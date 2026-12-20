@@ -119,3 +119,52 @@ Describe 'Test-InstallerBusy' {
         }
     }
 }
+
+Describe 'Get-InstalledInventory Timeout' {
+    It 'bricht ein haengendes winget nach ToolTimeoutSec ab und liefert leere Menge' {
+        $fake = Join-Path $TestDrive 'winget.cmd'
+        Set-Content -LiteralPath $fake -Value "@echo off`r`nping -n 30 127.0.0.1 >nul" -Encoding Ascii
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $inv = Get-InstalledInventory -WingetPath $fake -ChocoPath $null -ToolTimeoutSec 2
+        $sw.Stop()
+        $inv.WingetIds.Count | Should Be 0
+        $sw.Elapsed.TotalSeconds | Should BeLessThan 20
+        # Prozessbaum wurde beendet: kein ping aus dem Fake-Skript uebrig
+        Start-Sleep -Milliseconds 500
+        @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { $_.CommandLine -like '*-n 30 127.0.0.1*' }).Count | Should Be 0
+    }
+    It 'bricht ein haengendes choco ab und liefert leere Menge' {
+        $fake = Join-Path $TestDrive 'choco.cmd'
+        Set-Content -LiteralPath $fake -Value "@echo off`r`nping -n 30 127.0.0.1 >nul" -Encoding Ascii
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $inv = Get-InstalledInventory -WingetPath $null -ChocoPath $fake -ToolTimeoutSec 2
+        $sw.Stop()
+        $inv.ChocoIds.Count | Should Be 0
+        $sw.Elapsed.TotalSeconds | Should BeLessThan 25
+    }
+    It 'liest choco-Ausgabe (name|version) bei normalem Lauf' {
+        $fake = Join-Path $TestDrive 'choco_ok.cmd'
+        Set-Content -LiteralPath $fake -Value "@echo off`r`nif ""%1""==""--version"" (echo 2.2.0) else (echo vlc^|3.0.0& echo git^|2.40)" -Encoding Ascii
+        $inv = Get-InstalledInventory -WingetPath $null -ChocoPath $fake -ToolTimeoutSec 20
+        $inv.ChocoIds.Contains('VLC') | Should Be $true
+        $inv.ChocoIds.Contains('git') | Should Be $true
+    }
+}
+
+Describe 'Get-InstallerProcessName Ignorierliste' {
+    function New-FakeProc([int]$Id, [string]$Name) { [pscustomobject]@{ Id = $Id; ProcessName = $Name } }
+    It 'ignoriert residente Systemprozesse (TrustedInstaller, TiWorker, InstallAgent, InstallAgentUserBroker)' {
+        $procs = @(
+            (New-FakeProc 900001 'TrustedInstaller'), (New-FakeProc 900002 'tiworker'),
+            (New-FakeProc 900003 'InstallAgent'), (New-FakeProc 900004 'InstallAgentUserBroker')
+        )
+        @(Get-InstallerProcessName -Process $procs).Count | Should Be 0
+    }
+    It 'meldet echte Installer neben ignorierten' {
+        $procs = @((New-FakeProc 900001 'TrustedInstaller'), (New-FakeProc 900005 'VendorSetup'), (New-FakeProc 900006 'WINGET'))
+        $names = @(Get-InstallerProcessName -Process $procs)
+        $names -contains 'VendorSetup' | Should Be $true
+        $names -contains 'WINGET' | Should Be $true
+        $names -contains 'TrustedInstaller' | Should Be $false
+    }
+}
