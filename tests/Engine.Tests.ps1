@@ -575,6 +575,18 @@ Describe 'Invoke-Batch' {
     $s.Items['tot.eins'].Reason | Should Match 'Installations-Worker kaputt'
     $s.Items['tot.zwei'].Status | Should Be 'Fehlgeschlagen'
   }
+  It 'setzt verwaiste Zwischenstände (übergeben, aber kein Job in der Warteschlange) zurück statt zu hängen' {
+    $lib = New-FakeLibDir $script:FakeThrow
+    $s = New-TestState -Lines @('Gut.Eins', 'Gut.Zwei') -Options @{ LibDir = $lib }
+    $s.Items['gut.eins'].Status = 'Lädt herunter'; $s.Items['gut.eins'].HandedOver = $true
+    $s.Items['gut.zwei'].Status = 'Wiederholung geplant'; $s.Items['gut.zwei'].HandedOver = $true
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $render = { param($st) if ($sw.Elapsed.TotalSeconds -gt 10) { $st.Cancel = $true } }.GetNewClosure()   # Schutz gegen Hängen
+    Invoke-Batch -State $s -Keys @($s.Items.Keys) -MaxParallel 2 -Render $render
+    $s.Cancel | Should Be $false
+    $s.Items['gut.eins'].Status | Should Be 'Erfolgreich'
+    $s.Items['gut.zwei'].Status | Should Be 'Erfolgreich'
+  }
   It 'ruft Render mit dem State auf und kehrt bei leeren Keys sofort zurück' {
     $s = New-TestState
     $sw = [Diagnostics.Stopwatch]::StartNew()

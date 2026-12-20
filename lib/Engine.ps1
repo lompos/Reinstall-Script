@@ -444,11 +444,12 @@ function Invoke-Batch {
   if ($MaxParallel -lt 1) { $MaxParallel = 1 }
   $keyList = @($Keys | Where-Object { $_ -and $State.Items.Contains($_) } | Select-Object -Unique)
   if ($keyList.Count -eq 0) { return }
+  $queued = @($State.InstallQueue.ToArray() | ForEach-Object { [string]$_.Key })
   foreach ($k in $keyList) {
     # haengengebliebene Zwischenstaende (z. B. 'Wiederholung geplant') zuruecksetzen; schon eingereihte Jobs bleiben
     $it = $State.Items[$k]
     $st = [string]$it.Status
-    if ($st -eq 'Wartend' -or $Script:StatusTerminal -contains $st -or ($st -eq 'Lädt herunter' -and $it.HandedOver)) { continue }
+    if ($st -eq 'Wartend' -or $Script:StatusTerminal -contains $st -or ($it.HandedOver -and $queued -contains $k)) { continue }
     $it.HandedOver = $false
     $it.Status = 'Wartend'
   }
