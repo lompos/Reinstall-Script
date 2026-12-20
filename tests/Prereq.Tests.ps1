@@ -1,0 +1,349 @@
+﻿# Prereq.Tests.ps1 - Pester 3.4
+# Tests aendern nie den Systemzustand: alles Systemnahe wird gemockt, Initialize-* laufen nur mit -DryRun oder mit Mocks.
+. "$PSScriptRoot\..\lib\Common.ps1"
+. "$PSScriptRoot\..\lib\ProgramList.ps1"
+. "$PSScriptRoot\..\lib\Prereq.ps1"
+# Methods.ps1 (Task 4) liefert Get-WingetVersion / Test-WingetSupportsDownload / Invoke-FileDownload.
+$script:HasMethods = Test-Path -LiteralPath "$PSScriptRoot\..\lib\Methods.ps1"
+if ($script:HasMethods) { . "$PSScriptRoot\..\lib\Methods.ps1" }
+
+Describe 'New-PrereqItem' {
+    It 'hat die Form eines Programm-Items' {
+        $i = New-PrereqItem -Name 'Test'
+        $i.Name | Should Be 'Test'
+        $i.Status | Should Be 'Wartend'
+        $i.Progress | Should Be 0
+        $i.Method | Should Be ''
+        $i.Attempt | Should Be 1
+        $i.MaxAttempts | Should Be 1
+        $i.Critical | Should Be $false
+        ($i -is [hashtable]) | Should Be $true
+    }
+}
+
+Describe 'Get-PendingRebootReasons' {
+    It 'meldet CBS RebootPending' {
+        Mock Test-Path { $Path -like '*Component Based Servicing\RebootPending' }
+        Mock Get-ItemProperty { $null }
+        (Get-PendingRebootReasons) -join ';' | Should Match 'Component Based Servicing'
+    }
+    It 'meldet nichts auf sauberem System' {
+        Mock Test-Path { $false }; Mock Get-ItemProperty { $null }
+        @(Get-PendingRebootReasons).Count | Should Be 0
+    }
+    It 'meldet Windows Update RebootRequired' {
+        Mock Test-Path { $Path -like '*Auto Update\RebootRequired' }
+        Mock Get-ItemProperty { $null }
+        (Get-PendingRebootReasons) -join ';' | Should Match 'RebootRequired'
+    }
+    It 'meldet PendingFileRenameOperations' {
+        Mock Test-Path { $false }
+        Mock Get-ItemProperty {
+            if ($Name -eq 'PendingFileRenameOperations') { [pscustomobject]@{ PendingFileRenameOperations = @('\??\C:\a', '') } } else { $null }
+        }
+        (Get-PendingRebootReasons) -join ';' | Should Match 'PendingFileRenameOperations'
+    }
+    It 'meldet abweichenden ComputerName' {
+        Mock Test-Path { $false }
+        Mock Get-ItemProperty {
+            if ($Path -like '*ActiveComputerName') { [pscustomobject]@{ ComputerName = 'ALT' } }
+            elseif ($Path -like '*ComputerName') { [pscustomobject]@{ ComputerName = 'NEU' } }
+            else { $null }
+        }
+        (Get-PendingRebootReasons) -join ';' | Should Match 'ComputerName'
+    }
+}
+
+Describe 'Test-PendingReboot' {
+    It 'ist nur eine Warnung, nie kritisch' {
+        Mock Get-PendingRebootReasons { @('Component Based Servicing\RebootPending') }
+        $i = Test-PendingReboot
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Manuell nötig'
+        $i.Message | Should Match 'Installationen laufen weiter'
+    }
+    It 'ist ok ohne Gruende' {
+        Mock Get-PendingRebootReasons { @() }
+        $i = Test-PendingReboot
+        $i.Status | Should Be 'Erfolgreich'
+        $i.Critical | Should Be $false
+    }
+}
+
+Describe 'Get-RuntimePrograms' {
+    It 'zieht Laufzeiten aus der Liste und aus needs' {
+        $p = @([pscustomobject]@{Key='valve.steam';WingetId='Valve.Steam';Needs=@()},
+               [pscustomobject]@{Key='microsoft.vcredist.2015+.x64';WingetId='Microsoft.VCRedist.2015+.x64';Needs=@()},
+               [pscustomobject]@{Key='x';WingetId='X.Y';Needs=@('dotnet8','vcredist')})
+        $r = @(Get-RuntimePrograms -Programs $p)
+        ($r | ForEach-Object WingetId) -join ',' | Should Be 'Microsoft.VCRedist.2015+.x64,Microsoft.DotNet.DesktopRuntime.8'
+    }
+    It 'erkennt alle Laufzeit-Muster' {
+        $ids = 'Microsoft.VCRedist.2013.x86','Microsoft.DotNet.Runtime.6','EclipseAdoptium.Temurin.21.JDK','Oracle.JavaRuntimeEnvironment','Microsoft.XNARedist','Microsoft.VSTOR','Microsoft.DirectX'
+        $p = @($ids | ForEach-Object { [pscustomobject]@{Key=$_.ToLower();WingetId=$_;Needs=@()} })
+        @(Get-RuntimePrograms -Programs $p).Count | Should Be 7
+    }
+    It 'liefert needs-Programme als vollstaendige Programmobjekte (dotnet9, java)' {
+        $p = @([pscustomobject]@{Key='a';WingetId='A.B';Needs=@('dotnet9','java','unbekannt')})
+        $r = @(Get-RuntimePrograms -Programs $p)
+        ($r | ForEach-Object WingetId) -join ',' | Should Be 'Microsoft.DotNet.DesktopRuntime.9,EclipseAdoptium.Temurin.21.JRE'
+        $r[0].Key | Should Be 'microsoft.dotnet.desktopruntime.9'
+        $r[0].Name | Should Not BeNullOrEmpty
+    }
+    It 'liefert nichts ohne Laufzeiten' {
+        $p = @([pscustomobject]@{Key='a';WingetId='A.B';Needs=@()})
+        @(Get-RuntimePrograms -Programs $p).Count | Should Be 0
+    }
+    It 'verdoppelt nichts, wenn die Laufzeit schon in der Liste steht' {
+        $p = @([pscustomobject]@{Key='microsoft.dotnet.desktopruntime.8';WingetId='Microsoft.DotNet.DesktopRuntime.8';Needs=@()},
+               [pscustomobject]@{Key='a';WingetId='A.B';Needs=@('dotnet8')})
+        @(Get-RuntimePrograms -Programs $p).Count | Should Be 1
+    }
+}
+
+Describe 'Test-FreeSpace' {
+    It 'kritisch unter CriticalGB' {
+        Mock Get-PSDrive { [pscustomobject]@{ Free = 1GB } }
+        (Test-FreeSpace -MinGB 10 -CriticalGB 3).Critical | Should Be $true
+    }
+    It 'Warnung zwischen CriticalGB und MinGB' {
+        Mock Get-PSDrive { [pscustomobject]@{ Free = 5GB } }
+        $i = Test-FreeSpace -MinGB 10 -CriticalGB 3
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Manuell nötig'
+    }
+    It 'ok ab MinGB' {
+        Mock Get-PSDrive { [pscustomobject]@{ Free = 50GB } }
+        $i = Test-FreeSpace -MinGB 10 -CriticalGB 3
+        $i.Status | Should Be 'Erfolgreich'
+        $i.Critical | Should Be $false
+    }
+}
+
+Describe 'Get-SystemArchitecture' {
+    $oldW = $env:PROCESSOR_ARCHITEW6432; $oldA = $env:PROCESSOR_ARCHITECTURE
+    It 'bevorzugt PROCESSOR_ARCHITEW6432 (32-Bit-Prozess auf 64-Bit-Windows)' {
+        try { $env:PROCESSOR_ARCHITEW6432 = 'AMD64'; $env:PROCESSOR_ARCHITECTURE = 'x86'; Get-SystemArchitecture | Should Be 'x64' }
+        finally { $env:PROCESSOR_ARCHITEW6432 = $oldW; $env:PROCESSOR_ARCHITECTURE = $oldA }
+    }
+    It 'erkennt ARM64' {
+        try { $env:PROCESSOR_ARCHITEW6432 = $null; $env:PROCESSOR_ARCHITECTURE = 'ARM64'; Get-SystemArchitecture | Should Be 'ARM64' }
+        finally { $env:PROCESSOR_ARCHITEW6432 = $oldW; $env:PROCESSOR_ARCHITECTURE = $oldA }
+    }
+    It 'erkennt x86' {
+        try { $env:PROCESSOR_ARCHITEW6432 = $null; $env:PROCESSOR_ARCHITECTURE = 'x86'; Get-SystemArchitecture | Should Be 'x86' }
+        finally { $env:PROCESSOR_ARCHITEW6432 = $oldW; $env:PROCESSOR_ARCHITECTURE = $oldA }
+    }
+}
+
+Describe 'Test-SystemRequirements' {
+    It 'ok: aktuelle Version, x64, Admin' {
+        Mock Get-OsBuild { 22631 }; Mock Get-SystemArchitecture { 'x64' }; Mock Test-IsAdmin { $true }
+        $i = Test-SystemRequirements
+        $i.Status | Should Be 'Erfolgreich'
+        $i.Critical | Should Be $false
+    }
+    It 'kritisch ohne Administratorrechte' {
+        Mock Get-OsBuild { 22631 }; Mock Get-SystemArchitecture { 'x64' }; Mock Test-IsAdmin { $false }
+        $i = Test-SystemRequirements
+        $i.Critical | Should Be $true
+        $i.Status | Should Be 'Fehlgeschlagen'
+    }
+    It 'Build < 17763 ist nur Warnung: nur Choco/Direkt' {
+        Mock Get-OsBuild { 17134 }; Mock Get-SystemArchitecture { 'x64' }; Mock Test-IsAdmin { $true }
+        $i = Test-SystemRequirements
+        $i.Critical | Should Be $false
+        $i.Message | Should Match 'Choco/Direkt'
+        $i.Status | Should Be 'Manuell nötig'
+    }
+    It 'x86 ist nur Warnung' {
+        Mock Get-OsBuild { 22631 }; Mock Get-SystemArchitecture { 'x86' }; Mock Test-IsAdmin { $true }
+        $i = Test-SystemRequirements
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Manuell nötig'
+        $i.Message | Should Match 'x86'
+    }
+}
+
+Describe 'Test-InternetConnection' {
+    It 'ok, wenn die erste Adresse antwortet' {
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 200; Date = $null; Error = '' } }
+        $i = Test-InternetConnection -TimeoutSec 3
+        $i.Status | Should Be 'Erfolgreich'
+        $i.Critical | Should Be $false
+    }
+    It 'faellt auf die zweite Adresse zurueck' {
+        Mock Invoke-HttpProbe { if ($Url -like '*msftconnecttest*') { @{ Ok = $false; Error = 'x' } } else { @{ Ok = $true; StatusCode = 204 } } }
+        (Test-InternetConnection -TimeoutSec 3).Status | Should Be 'Erfolgreich'
+        Assert-MockCalled Invoke-HttpProbe -Exactly 2 -Scope It
+    }
+    It 'kritisch, wenn beides scheitert' {
+        Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout' } }
+        $i = Test-InternetConnection -TimeoutSec 3
+        $i.Critical | Should Be $true
+        $i.Status | Should Be 'Fehlgeschlagen'
+        $i.Message | Should Be 'Keine Internetverbindung – Netzwerkkabel/WLAN prüfen, dann erneut starten'
+    }
+    It 'reicht den Timeout an die Probe weiter' {
+        Mock Invoke-HttpProbe { @{ Ok = $true } }
+        [void](Test-InternetConnection -TimeoutSec 7)
+        Assert-MockCalled Invoke-HttpProbe -ParameterFilter { $TimeoutSec -eq 7 } -Scope It
+    }
+}
+
+Describe 'Invoke-HttpProbe' {
+    It 'nicht aufloesbarer Host: Ok=false mit Fehlertext, kein Wurf' {
+        $r = Invoke-HttpProbe -Url 'https://nonexistent.invalid/' -TimeoutSec 5
+        $r.Ok | Should Be $false
+        $r.Error | Should Not BeNullOrEmpty
+    }
+    It 'haengender Server: hartes Timeout' {
+        $port = 49000 + (Get-Random -Maximum 900)
+        $l = New-Object System.Net.HttpListener
+        $l.Prefixes.Add("http://localhost:$port/")
+        $l.Start()
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = Invoke-HttpProbe -Url "http://localhost:$port/" -TimeoutSec 1
+            $sw.Stop()
+            $r.Ok | Should Be $false
+            $r.Error | Should Be 'Timeout'
+            ($sw.Elapsed.TotalSeconds -lt 5) | Should Be $true
+        } finally { $l.Stop(); $l.Close() }
+    }
+}
+
+Describe 'Enable-Tls12' {
+    It 'setzt TLS 1.2 fuer diesen Prozess' {
+        $old = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls
+            Enable-Tls12
+            ([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) | Should Be ([int][Net.SecurityProtocolType]::Tls12)
+        } finally { [Net.ServicePointManager]::SecurityProtocol = $old }
+    }
+}
+
+Describe 'Sync-SystemTime' {
+    It 'ok bei kleiner Abweichung, ohne w32tm' {
+        Mock Get-RemoteUtcTime { [DateTime]::UtcNow.AddSeconds(20) }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $i = Sync-SystemTime
+        $i.Status | Should Be 'Erfolgreich'
+        Assert-MockCalled Invoke-ProcessWithTimeout -Exactly 0 -Scope It
+    }
+    It 'DryRun: grosse Abweichung wird nur gemeldet' {
+        Mock Get-RemoteUtcTime { [DateTime]::UtcNow.AddHours(2) }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        Mock Start-Service { throw 'darf nicht laufen' }
+        $i = Sync-SystemTime -DryRun
+        $i.Status | Should Be 'Geplant (DryRun)'
+        $i.Message | Should Match 'würde'
+        Assert-MockCalled Invoke-ProcessWithTimeout -Exactly 0 -Scope It
+    }
+    It 'synchronisiert bei grosser Abweichung und prueft erneut' {
+        $global:PrereqTestCalls = 0
+        Mock Get-RemoteUtcTime { $global:PrereqTestCalls++; if ($global:PrereqTestCalls -le 1) { [DateTime]::UtcNow.AddHours(2) } else { [DateTime]::UtcNow } }
+        Mock Start-Service { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $i = Sync-SystemTime
+        $i.Status | Should Be 'Erfolgreich'
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like '*manualpeerlist:time.windows.com*' } -Scope It
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like '*resync*' } -Scope It
+        Remove-Variable PrereqTestCalls -Scope Global
+    }
+    It 'Warnung statt Abbruch, wenn die Zeit nicht pruefbar ist' {
+        Mock Get-RemoteUtcTime { $null }
+        $i = Sync-SystemTime
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Manuell nötig'
+    }
+    It 'Warnung, wenn die Abweichung bleibt' {
+        Mock Get-RemoteUtcTime { [DateTime]::UtcNow.AddHours(2) }
+        Mock Start-Service { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $i = Sync-SystemTime
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Manuell nötig'
+    }
+}
+
+Describe 'Test-Helpers' {
+    It 'ok, wenn alles da ist' {
+        Mock Test-Path { $true }; Mock Get-Command { [pscustomobject]@{ Name = 'x' } }
+        (Test-Helpers).Status | Should Be 'Erfolgreich'
+    }
+    It 'Warnung, wenn etwas fehlt' {
+        Mock Test-Path { $false }; Mock Get-Command { $null }
+        $i = Test-Helpers
+        $i.Status | Should Be 'Manuell nötig'
+        $i.Critical | Should Be $false
+        $i.Message | Should Match 'schtasks'
+    }
+}
+
+Describe 'Initialize-Winget -DryRun' {
+    It 'installiert im DryRun nichts' {
+        Mock Get-Command { $null }; Mock Add-AppxPackage { throw 'darf nicht laufen' }; Mock Install-Module { throw 'darf nicht laufen' }
+        Mock Test-Path { $false }; Mock Get-AppxPackage { $null }
+        $r = Initialize-Winget -DryRun
+        $r.Path | Should BeNullOrEmpty
+        $r.Item.Message | Should Match 'würde'
+        $r.Item.Status | Should Be 'Geplant (DryRun)'
+    }
+    It 'startet im DryRun keinen Prozess und laedt nichts' {
+        Mock Get-Command { $null }; Mock Test-Path { $false }; Mock Get-AppxPackage { $null }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Winget -DryRun
+        Assert-MockCalled Invoke-ProcessWithTimeout -Exactly 0 -Scope It
+    }
+}
+
+Describe 'Initialize-Winget mit vorhandenem winget (braucht Methods.ps1)' {
+    It 'findet winget, nutzt den vollen Pfad und aendert im DryRun nichts' -Skip:(-not $script:HasMethods) {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\fake\winget.exe' } }
+        Mock Get-WingetVersion { [version]'1.30.320' }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Winget -DryRun
+        $r.Path | Should Be 'C:\fake\winget.exe'
+        $r.Version | Should Be ([version]'1.30.320')
+        $r.Item.Status | Should Be 'Erfolgreich'
+        $r.Item.Message | Should Match '1\.30'
+    }
+    It 'aktualisiert die Quellen (Timeout 120 s), wenn nicht DryRun' -Skip:(-not $script:HasMethods) {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\fake\winget.exe' } }
+        Mock Get-WingetVersion { [version]'1.30.320' }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $r = Initialize-Winget
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--disable-interactivity*' -and $TimeoutSec -eq 120 } -Scope It
+        $r.Path | Should Be 'C:\fake\winget.exe'
+    }
+    It 'altes winget (< 1.8): DryRun meldet "würde aktualisieren", behaelt den Pfad' -Skip:(-not $script:HasMethods) {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\fake\winget.exe' } }
+        Mock Get-WingetVersion { [version]'1.7.0' }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Winget -DryRun
+        $r.Path | Should Be 'C:\fake\winget.exe'
+        $r.Item.Status | Should Be 'Geplant (DryRun)'
+        $r.Item.Message | Should Match 'würde'
+    }
+}
+
+Describe 'Initialize-Choco' {
+    It 'DryRun ohne Chocolatey: nur "würde installieren"' {
+        Mock Test-Path { $false }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Choco -DryRun
+        $r.Path | Should BeNullOrEmpty
+        $r.Item.Message | Should Match 'würde'
+        $r.Item.Status | Should Be 'Geplant (DryRun)'
+        Assert-MockCalled Invoke-ProcessWithTimeout -Exactly 0 -Scope It
+    }
+    It 'vorhandenes Chocolatey wird nur zurueckgegeben' {
+        Mock Test-Path { $true }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Choco
+        $r.Path | Should Match 'chocolatey\\bin\\choco\.exe$'
+        $r.Item.Status | Should Be 'Erfolgreich'
+    }
+}
