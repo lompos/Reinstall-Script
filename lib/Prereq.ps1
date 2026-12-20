@@ -202,7 +202,7 @@ function Test-FreeSpace {
 
 function Test-InternetConnection {
   param([int]$TimeoutSec = 10)
-  $urls = @('https://www.msftconnecttest.com/connecttest.txt', 'https://www.google.com/generate_204')
+  $urls = @('https://www.google.com/generate_204', 'https://www.microsoft.com')
   foreach ($u in $urls) {
     $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
     if ($r -and $r.Ok) {

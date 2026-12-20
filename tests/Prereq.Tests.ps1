@@ -173,7 +173,7 @@ Describe 'Test-InternetConnection' {
         $i.Critical | Should Be $false
     }
     It 'faellt auf die zweite Adresse zurueck' {
-        Mock Invoke-HttpProbe { if ($Url -like '*msftconnecttest*') { @{ Ok = $false; Error = 'x' } } else { @{ Ok = $true; StatusCode = 204 } } }
+        Mock Invoke-HttpProbe { if ($Url -like '*google*') { @{ Ok = $false; Error = 'x' } } else { @{ Ok = $true; StatusCode = 204 } } }
         (Test-InternetConnection -TimeoutSec 3).Status | Should Be 'Erfolgreich'
         Assert-MockCalled Invoke-HttpProbe -Exactly 2 -Scope It
     }
