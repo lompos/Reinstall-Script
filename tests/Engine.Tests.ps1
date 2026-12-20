@@ -114,7 +114,7 @@ $script:FakeConcurrency = @'
 function Invoke-ProgramWorker {
   param($State, $Key)
   $State.Trace.Enqueue('pstart|' + $Key + '|' + [DateTime]::UtcNow.Ticks)
-  Start-Sleep -Milliseconds 700
+  Start-Sleep -Milliseconds 1000
   $State.Trace.Enqueue('pend|' + $Key + '|' + [DateTime]::UtcNow.Ticks)
   $State.Items[$Key].Status = 'Erfolgreich'
 }
@@ -270,112 +270,136 @@ Describe 'Invoke-ProgramWorker' {
   $wgChoco = @{ Winget = 'C:\fake\winget.exe'; WingetCanDownload = $true; Choco = $null; ChocoInstallable = $true }
   $okJob = { @{ Ok = $true; Job = @{ Key = [string]$Program.Key; Method = $Method; Kind = 'local'; FilePath = 'C:\fake\setup.exe'; Arguments = '/S'; SuccessCodes = [int[]]@(0); AsLimitedUser = $false; PackageId = '' }; Reason = ''; Retry = $false } }
 
-  It 'leere Kette mit ManualUrl aus Resolve-DirectSource -> Manuell nötig mit Link' {
-    Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/handbuch' } }
-    $s = New-TestState -Lines @('Spezial Treiber') -Tools $noTools
-    Invoke-ProgramWorker -State $s -Key 'spezial treiber'
-    $s.Items['spezial treiber'].Status | Should Be 'Manuell nötig'
-    $s.Items['spezial treiber'].Message | Should Be 'https://example.org/handbuch'
+  Context 'leere Kette mit ManualUrl aus Resolve-DirectSource -> Manuell nötig mit Link' {
+    It 'leere Kette mit ManualUrl aus Resolve-DirectSource -> Manuell nötig mit Link' {
+      Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/handbuch' } }
+      $s = New-TestState -Lines @('Spezial Treiber') -Tools $noTools
+      Invoke-ProgramWorker -State $s -Key 'spezial treiber'
+      $s.Items['spezial treiber'].Status | Should Be 'Manuell nötig'
+      $s.Items['spezial treiber'].Message | Should Be 'https://example.org/handbuch'
+    }
   }
-  It 'leere Kette ohne ManualUrl, mit winget-ID -> winstall-Link' {
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $noTools
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
-    $s.Items['foo.bar'].Message | Should Be 'https://winstall.app/apps/Foo.Bar'
+  Context 'leere Kette ohne ManualUrl, mit winget-ID -> winstall-Link' {
+    It 'leere Kette ohne ManualUrl, mit winget-ID -> winstall-Link' {
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $noTools
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+      $s.Items['foo.bar'].Message | Should Be 'https://winstall.app/apps/Foo.Bar'
+    }
   }
-  It 'leere Kette ohne ManualUrl, nur Name -> Google-Suche' {
-    $s = New-TestState -Lines @('Nur Ein Name') -Tools $noTools
-    Invoke-ProgramWorker -State $s -Key 'nur ein name'
-    $s.Items['nur ein name'].Status | Should Be 'Manuell nötig'
-    $s.Items['nur ein name'].Message | Should Be 'https://www.google.com/search?q=Nur%20Ein%20Name+download'
+  Context 'leere Kette ohne ManualUrl, nur Name -> Google-Suche' {
+    It 'leere Kette ohne ManualUrl, nur Name -> Google-Suche' {
+      $s = New-TestState -Lines @('Nur Ein Name') -Tools $noTools
+      Invoke-ProgramWorker -State $s -Key 'nur ein name'
+      $s.Items['nur ein name'].Status | Should Be 'Manuell nötig'
+      $s.Items['nur ein name'].Message | Should Be 'https://www.google.com/search?q=Nur%20Ein%20Name+download'
+    }
   }
-  It 'DryRun -> Geplant (DryRun) mit Methode, nichts geladen' {
-    Mock Invoke-MethodDownload { throw 'darf im DryRun nicht laufen' }
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Geplant (DryRun)'
-    $s.Items['foo.bar'].Message | Should Be 'würde via winget installieren'
-    $s.Items['foo.bar'].Method | Should Be 'winget'
-    Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly
-    $s.InstallQueue.Count | Should Be 0
+  Context 'DryRun -> Geplant (DryRun) mit Methode, nichts geladen' {
+    It 'DryRun -> Geplant (DryRun) mit Methode, nichts geladen' {
+      Mock Invoke-MethodDownload { throw 'darf im DryRun nicht laufen' }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Geplant (DryRun)'
+      $s.Items['foo.bar'].Message | Should Be 'würde via winget installieren'
+      $s.Items['foo.bar'].Method | Should Be 'winget'
+      Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly
+      $s.InstallQueue.Count | Should Be 0
+    }
   }
-  It 'Download ok -> Job in die Warteschlange, Status bleibt Lädt herunter mit 100 %' {
-    Mock Invoke-MethodDownload $okJob
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $i = $s.Items['foo.bar']
-    $i.Status | Should Be 'Lädt herunter'
-    $i.Progress | Should Be 100
-    $i.Method | Should Be 'winget'
-    $i.HandedOver | Should Be $true
-    $s.InstallQueue.Count | Should Be 1
-    $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
-    $j.Key | Should Be 'foo.bar'
-    $j.Method | Should Be 'winget'
+  Context 'Download ok -> Job in die Warteschlange, Status bleibt Lädt herunter mit 100 %' {
+    It 'Download ok -> Job in die Warteschlange, Status bleibt Lädt herunter mit 100 %' {
+      Mock Invoke-MethodDownload $okJob
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $i = $s.Items['foo.bar']
+      $i.Status | Should Be 'Lädt herunter'
+      $i.Progress | Should Be 100
+      $i.Method | Should Be 'winget'
+      $i.HandedOver | Should Be $true
+      $s.InstallQueue.Count | Should Be 1
+      $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
+      $j.Key | Should Be 'foo.bar'
+      $j.Method | Should Be 'winget'
+    }
   }
-  It 'Download einer Methode scheitert -> nächste Methode' {
-    Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'winget' } { @{ Ok = $false; Job = $null; Reason = 'winget: Kein passendes Paket gefunden'; Retry = $false } }
-    Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'choco' } $okJob
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $i = $s.Items['foo.bar']
-    $i.ChainIndex | Should Be 1
-    $i.Method | Should Be 'choco'
-    $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
-    $j.Method | Should Be 'choco'
+  Context 'Download einer Methode scheitert -> nächste Methode' {
+    It 'Download einer Methode scheitert -> nächste Methode' {
+      Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'winget' } { @{ Ok = $false; Job = $null; Reason = 'winget: Kein passendes Paket gefunden'; Retry = $false } }
+      Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'choco' } $okJob
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $i = $s.Items['foo.bar']
+      $i.ChainIndex | Should Be 1
+      $i.Method | Should Be 'choco'
+      $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
+      $j.Method | Should Be 'choco'
+    }
   }
-  It 'beginnt bei ChainIndex' {
-    Mock Invoke-MethodDownload $okJob
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    $s.Items['foo.bar'].ChainIndex = 1
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly -ParameterFilter { $Method -eq 'winget' }
-    Assert-MockCalled Invoke-MethodDownload -Scope It -Times 1 -Exactly -ParameterFilter { $Method -eq 'choco' }
+  Context 'beginnt bei ChainIndex' {
+    It 'beginnt bei ChainIndex' {
+      Mock Invoke-MethodDownload $okJob
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      $s.Items['foo.bar'].ChainIndex = 1
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly -ParameterFilter { $Method -eq 'winget' }
+      Assert-MockCalled Invoke-MethodDownload -Scope It -Times 1 -Exactly -ParameterFilter { $Method -eq 'choco' }
+    }
   }
-  It 'alle Methoden scheitern -> Fehlgeschlagen mit Grund und Retry des letzten Ergebnisses' {
-    Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0} kaputt' -f $Method); Retry = ($Method -eq 'choco') } }
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $i = $s.Items['foo.bar']
-    $i.Status | Should Be 'Fehlgeschlagen'
-    $i.Reason | Should Be 'choco kaputt'
-    $i.Retry | Should Be $true
-    $s.InstallQueue.Count | Should Be 0
+  Context 'alle Methoden scheitern -> Fehlgeschlagen mit Grund und Retry des letzten Ergebnisses' {
+    It 'alle Methoden scheitern -> Fehlgeschlagen mit Grund und Retry des letzten Ergebnisses' {
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0} kaputt' -f $Method); Retry = ($Method -eq 'choco') } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $i = $s.Items['foo.bar']
+      $i.Status | Should Be 'Fehlgeschlagen'
+      $i.Reason | Should Be 'choco kaputt'
+      $i.Retry | Should Be $true
+      $s.InstallQueue.Count | Should Be 0
+    }
   }
-  It 'alle scheitern ohne Retry, ManualUrl vorhanden -> Manuell nötig' {
-    Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'nicht gefunden'; Retry = $false } }
-    Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
-    $s.Items['foo.bar'].Message | Should Be 'https://example.org/selbst'
-    $s.Items['foo.bar'].Reason | Should Be 'nicht gefunden'
+  Context 'alle scheitern ohne Retry, ManualUrl vorhanden -> Manuell nötig' {
+    It 'alle scheitern ohne Retry, ManualUrl vorhanden -> Manuell nötig' {
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'nicht gefunden'; Retry = $false } }
+      Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+      $s.Items['foo.bar'].Message | Should Be 'https://example.org/selbst'
+      $s.Items['foo.bar'].Reason | Should Be 'nicht gefunden'
+    }
   }
-  It 'alle scheitern mit Retry, ManualUrl vorhanden: erst wiederholen, im letzten Versuch Manuell nötig' {
-    Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'Netz weg'; Retry = $true } }
-    Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
-    $s.Items['foo.bar'].Retry | Should Be $true
-    $s.Items['foo.bar'].Attempt = 3; $s.Items['foo.bar'].MaxAttempts = 3; $s.Items['foo.bar'].ChainIndex = 0
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+  Context 'alle scheitern mit Retry, ManualUrl vorhanden: erst wiederholen, im letzten Versuch Manuell nötig' {
+    It 'alle scheitern mit Retry, ManualUrl vorhanden: erst wiederholen, im letzten Versuch Manuell nötig' {
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'Netz weg'; Retry = $true } }
+      Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['foo.bar'].Retry | Should Be $true
+      $s.Items['foo.bar'].Attempt = 3; $s.Items['foo.bar'].MaxAttempts = 3; $s.Items['foo.bar'].ChainIndex = 0
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+    }
   }
-  It 'Exception -> Fehlgeschlagen mit Exception-Text' {
-    Mock Invoke-MethodDownload { throw 'Boom im Download' }
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
-    $s.Items['foo.bar'].Reason | Should Match 'Boom im Download'
+  Context 'Exception -> Fehlgeschlagen mit Exception-Text' {
+    It 'Exception -> Fehlgeschlagen mit Exception-Text' {
+      Mock Invoke-MethodDownload { throw 'Boom im Download' }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['foo.bar'].Reason | Should Match 'Boom im Download'
+    }
   }
-  It 'Cancel -> lädt nichts' {
-    Mock Invoke-MethodDownload $okJob
-    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
-    $s.Cancel = $true
-    Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly
-    $s.InstallQueue.Count | Should Be 0
+  Context 'Cancel -> lädt nichts' {
+    It 'Cancel -> lädt nichts' {
+      Mock Invoke-MethodDownload $okJob
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      $s.Cancel = $true
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly
+      $s.InstallQueue.Count | Should Be 0
+    }
   }
 }
 
@@ -384,103 +408,117 @@ Describe 'Invoke-ProgramWorker' {
 Describe 'Invoke-InstallWorker' {
   Mock Test-InstallerBusy { $null }
 
-  It 'setzt die Ergebnisse je Exit-Info' {
-    Mock Invoke-InstallJob {
-      switch ($Job.Key) {
-        'ok.reboot'     { New-Result -Result 'Success' -Reboot $true -Message 'Erfolgreich, Neustart nötig' -ExitCode 3010 }
-        'schon.da'      { New-Result -Result 'AlreadyInstalled' -Message 'Bereits installiert' }
-        'weiter.geht'   { New-Result -Result 'NotFound' -Message 'Kein passendes Paket gefunden' }
-        'nochmal.bitte' { New-Result -Result 'Busy' -Retry $true -Message 'Eine andere Installation läuft gerade' -ExitCode 1618 }
-        'ende.aus'      { New-Result -Result 'Failed' -Message 'Exit-Code 5 (0x00000005)' -ExitCode 5 }
+  Context 'setzt die Ergebnisse je Exit-Info' {
+    It 'setzt die Ergebnisse je Exit-Info' {
+      Mock Invoke-InstallJob {
+        switch ($Job.Key) {
+          'ok.reboot'     { New-Result -Result 'Success' -Reboot $true -Message 'Erfolgreich, Neustart nötig' -ExitCode 3010 }
+          'schon.da'      { New-Result -Result 'AlreadyInstalled' -Message 'Bereits installiert' }
+          'weiter.geht'   { New-Result -Result 'NotFound' -Message 'Kein passendes Paket gefunden' }
+          'nochmal.bitte' { New-Result -Result 'Busy' -Retry $true -Message 'Eine andere Installation läuft gerade' -ExitCode 1618 }
+          'ende.aus'      { New-Result -Result 'Failed' -Message 'Exit-Code 5 (0x00000005)' -ExitCode 5 }
+        }
       }
+      $s = New-TestState -Lines @('Ok.Reboot', 'Schon.Da', 'Weiter.Geht', 'Nochmal.Bitte', 'Ende.Aus')
+      foreach ($k in 'ok.reboot', 'schon.da', 'weiter.geht', 'nochmal.bitte') { Set-Queued -State $s -Key $k }
+      Set-Queued -State $s -Key 'ende.aus' -Chain @('winget')
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['ok.reboot'].Status | Should Be 'Erfolgreich'
+      $s.Items['ok.reboot'].Reboot | Should Be $true
+      $s.RebootRequired | Should Be $true
+      $s.Items['schon.da'].Status | Should Be 'Bereits installiert'
+      $s.Items['weiter.geht'].Status | Should Be 'Wartend'
+      $s.Items['weiter.geht'].ChainIndex | Should Be 1
+      $s.Items['weiter.geht'].Reason | Should Match 'Kein passendes Paket'
+      $s.Items['nochmal.bitte'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['nochmal.bitte'].Retry | Should Be $true
+      $s.Items['nochmal.bitte'].Reason | Should Match 'andere Installation'
+      $s.Items['ende.aus'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['ende.aus'].Retry | Should Be $false
+      $s.InstallerRunning | Should BeNullOrEmpty
+      $s.InstallQueue.Count | Should Be 0
+      @(Get-TraceEvents $s | Where-Object { $_.Kind -eq 'start' }).Count | Should Be 5
     }
-    $s = New-TestState -Lines @('Ok.Reboot', 'Schon.Da', 'Weiter.Geht', 'Nochmal.Bitte', 'Ende.Aus')
-    foreach ($k in 'ok.reboot', 'schon.da', 'weiter.geht', 'nochmal.bitte') { Set-Queued -State $s -Key $k }
-    Set-Queued -State $s -Key 'ende.aus' -Chain @('winget')
-    $s.BatchDone = $true
-    Invoke-InstallWorker -State $s
-    $s.Items['ok.reboot'].Status | Should Be 'Erfolgreich'
-    $s.Items['ok.reboot'].Reboot | Should Be $true
-    $s.RebootRequired | Should Be $true
-    $s.Items['schon.da'].Status | Should Be 'Bereits installiert'
-    $s.Items['weiter.geht'].Status | Should Be 'Wartend'
-    $s.Items['weiter.geht'].ChainIndex | Should Be 1
-    $s.Items['weiter.geht'].Reason | Should Match 'Kein passendes Paket'
-    $s.Items['nochmal.bitte'].Status | Should Be 'Fehlgeschlagen'
-    $s.Items['nochmal.bitte'].Retry | Should Be $true
-    $s.Items['nochmal.bitte'].Reason | Should Match 'andere Installation'
-    $s.Items['ende.aus'].Status | Should Be 'Fehlgeschlagen'
-    $s.Items['ende.aus'].Retry | Should Be $false
-    $s.InstallerRunning | Should BeNullOrEmpty
-    $s.InstallQueue.Count | Should Be 0
-    @(Get-TraceEvents $s | Where-Object { $_.Kind -eq 'start' }).Count | Should Be 5
   }
-  It 'Exception in einem Job stoppt die anderen nicht' {
-    Mock Invoke-InstallJob { if ($Job.Key -eq 'boom.eins') { throw 'Explodiert' }; New-Result -Result 'Success' -Message 'Erfolgreich' }
-    $s = New-TestState -Lines @('Boom.Eins', 'Gut.Zwei')
-    Set-Queued -State $s -Key 'boom.eins'; Set-Queued -State $s -Key 'gut.zwei'
-    $s.BatchDone = $true
-    Invoke-InstallWorker -State $s
-    $s.Items['boom.eins'].Status | Should Be 'Fehlgeschlagen'
-    $s.Items['boom.eins'].Reason | Should Match 'Explodiert'
-    $s.Items['gut.zwei'].Status | Should Be 'Erfolgreich'
+  Context 'Exception in einem Job stoppt die anderen nicht' {
+    It 'Exception in einem Job stoppt die anderen nicht' {
+      Mock Invoke-InstallJob { if ($Job.Key -eq 'boom.eins') { throw 'Explodiert' }; New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $s = New-TestState -Lines @('Boom.Eins', 'Gut.Zwei')
+      Set-Queued -State $s -Key 'boom.eins'; Set-Queued -State $s -Key 'gut.zwei'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['boom.eins'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['boom.eins'].Reason | Should Match 'Explodiert'
+      $s.Items['gut.zwei'].Status | Should Be 'Erfolgreich'
+    }
   }
-  It 'wartet bei belegtem Installer (Grenzen per Options) und installiert dann trotzdem' {
-    Mock Test-InstallerBusy { 'FakeSetup' }
-    Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
-    $s = New-TestState -Lines @('Warte.Mal') -Options @{ BusyWaitMaxSec = 1; BusyWaitStepSec = 1 }
-    Set-Queued -State $s -Key 'warte.mal'
-    $s.BatchDone = $true
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-InstallWorker -State $s
-    $sw.Elapsed.TotalSeconds | Should BeGreaterThan 0.9
-    $sw.Elapsed.TotalSeconds | Should BeLessThan 10
-    Assert-MockCalled Test-InstallerBusy -Scope It -Times 2
-    Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly
-    $s.Items['warte.mal'].Status | Should Be 'Erfolgreich'
+  Context 'wartet bei belegtem Installer (Grenzen per Options) und installiert dann trotzdem' {
+    It 'wartet bei belegtem Installer (Grenzen per Options) und installiert dann trotzdem' {
+      Mock Test-InstallerBusy { 'FakeSetup' }
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $s = New-TestState -Lines @('Warte.Mal') -Options @{ BusyWaitMaxSec = 1; BusyWaitStepSec = 1 }
+      Set-Queued -State $s -Key 'warte.mal'
+      $s.BatchDone = $true
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      Invoke-InstallWorker -State $s
+      $sw.Elapsed.TotalSeconds | Should BeGreaterThan 0.9
+      $sw.Elapsed.TotalSeconds | Should BeLessThan 10
+      Assert-MockCalled Test-InstallerBusy -Scope It -Times 2
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly
+      $s.Items['warte.mal'].Status | Should Be 'Erfolgreich'
+    }
   }
-  It 'richtet Chocolatey bei Bedarf genau einmal ein' {
-    Mock Initialize-Choco { @{ Item = $null; Path = 'C:\fake\choco.exe' } }
-    Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
-    $tools = @{ Winget = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $true }
-    $s = New-TestState -Lines @('Choco.Eins', 'Choco.Zwei') -Tools $tools
-    Set-Queued -State $s -Key 'choco.eins' -Chain @('choco') -Kind 'choco-install'
-    Set-Queued -State $s -Key 'choco.zwei' -Chain @('choco') -Kind 'choco-install'
-    $s.BatchDone = $true
-    Invoke-InstallWorker -State $s
-    Assert-MockCalled Initialize-Choco -Scope It -Times 1 -Exactly
-    Assert-MockCalled Invoke-InstallJob -Scope It -Times 2 -Exactly
-    $s.Tools.Choco | Should Be 'C:\fake\choco.exe'
+  Context 'richtet Chocolatey bei Bedarf genau einmal ein' {
+    It 'richtet Chocolatey bei Bedarf genau einmal ein' {
+      Mock Initialize-Choco { @{ Item = $null; Path = 'C:\fake\choco.exe' } }
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $tools = @{ Winget = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $true }
+      $s = New-TestState -Lines @('Choco.Eins', 'Choco.Zwei') -Tools $tools
+      Set-Queued -State $s -Key 'choco.eins' -Chain @('choco') -Kind 'choco-install'
+      Set-Queued -State $s -Key 'choco.zwei' -Chain @('choco') -Kind 'choco-install'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      Assert-MockCalled Initialize-Choco -Scope It -Times 1 -Exactly
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 2 -Exactly
+      $s.Tools.Choco | Should Be 'C:\fake\choco.exe'
+    }
   }
-  It 'Chocolatey nicht herstellbar: nur ein Versuch, ChocoInstallable aus' {
-    Mock Initialize-Choco { @{ Item = $null; Path = $null } }
-    Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Chocolatey ist nicht verfügbar' -ExitCode -1 }
-    $tools = @{ Winget = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $true }
-    $s = New-TestState -Lines @('Choco.Eins', 'Choco.Zwei') -Tools $tools
-    Set-Queued -State $s -Key 'choco.eins' -Chain @('choco') -Kind 'choco-install'
-    Set-Queued -State $s -Key 'choco.zwei' -Chain @('choco') -Kind 'choco-install'
-    $s.BatchDone = $true
-    Invoke-InstallWorker -State $s
-    Assert-MockCalled Initialize-Choco -Scope It -Times 1 -Exactly
-    $s.Tools.ChocoInstallable | Should Be $false
-    $s.Items['choco.eins'].Status | Should Be 'Fehlgeschlagen'
+  Context 'Chocolatey nicht herstellbar: nur ein Versuch, ChocoInstallable aus' {
+    It 'Chocolatey nicht herstellbar: nur ein Versuch, ChocoInstallable aus' {
+      Mock Initialize-Choco { @{ Item = $null; Path = $null } }
+      Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Chocolatey ist nicht verfügbar' -ExitCode -1 }
+      $tools = @{ Winget = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $true }
+      $s = New-TestState -Lines @('Choco.Eins', 'Choco.Zwei') -Tools $tools
+      Set-Queued -State $s -Key 'choco.eins' -Chain @('choco') -Kind 'choco-install'
+      Set-Queued -State $s -Key 'choco.zwei' -Chain @('choco') -Kind 'choco-install'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      Assert-MockCalled Initialize-Choco -Scope It -Times 1 -Exactly
+      $s.Tools.ChocoInstallable | Should Be $false
+      $s.Items['choco.eins'].Status | Should Be 'Fehlgeschlagen'
+    }
   }
-  It 'Cancel -> keine weiteren Jobs' {
-    Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
-    $s = New-TestState -Lines @('Gut.Eins')
-    Set-Queued -State $s -Key 'gut.eins'
-    $s.Cancel = $true
-    Invoke-InstallWorker -State $s
-    Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
+  Context 'Cancel -> keine weiteren Jobs' {
+    It 'Cancel -> keine weiteren Jobs' {
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $s = New-TestState -Lines @('Gut.Eins')
+      Set-Queued -State $s -Key 'gut.eins'
+      $s.Cancel = $true
+      Invoke-InstallWorker -State $s
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
+    }
   }
-  It 'DryRun -> führt keinen Job aus' {
-    Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
-    $s = New-TestState -Lines @('Gut.Eins') -Options @{ DryRun = $true }
-    Set-Queued -State $s -Key 'gut.eins'
-    $s.BatchDone = $true
-    Invoke-InstallWorker -State $s
-    Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
-    $s.Items['gut.eins'].Status | Should Be 'Geplant (DryRun)'
+  Context 'DryRun -> führt keinen Job aus' {
+    It 'DryRun -> führt keinen Job aus' {
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $s = New-TestState -Lines @('Gut.Eins') -Options @{ DryRun = $true }
+      Set-Queued -State $s -Key 'gut.eins'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
+      $s.Items['gut.eins'].Status | Should Be 'Geplant (DryRun)'
+    }
   }
 }
 
