@@ -1,6 +1,17 @@
 ﻿. "$PSScriptRoot\..\lib\Common.ps1"
 . "$PSScriptRoot\..\lib\Methods.ps1"
 
+# Gefälschte HTTP-Antwort für Tests ohne Netzwerk (Form wie HttpWebResponse, soweit Methods.ps1 sie benutzt)
+function New-FakeResponse {
+  param([int]$Status, [string]$Location = '', [byte[]]$Body = $null)
+  $len = -1L
+  if ($null -ne $Body) { $len = [long]$Body.Length }
+  $o = [pscustomobject]@{ StatusCode = $Status; Headers = @{ Location = $Location }; ContentLength = $len; Body = $Body }
+  $o | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value { New-Object System.IO.MemoryStream (, [byte[]]$this.Body) }
+  $o | Add-Member -MemberType ScriptMethod -Name Close -Value { }
+  return $o
+}
+
 # ------------------------------------------------------------------ Tests aus dem Plan (wörtlich)
 
 Describe 'Get-ExitCodeInfo' {
@@ -477,13 +488,187 @@ Describe 'Invoke-MethodDownload – choco' {
     $r.Ok | Should Be $true; $r.Job.Kind | Should Be 'choco-install'; $r.Job.PackageId | Should Be 'xtool'
     Assert-MockCalled Test-ChocoPackageExists -Scope It -Times 0 -Exactly
   }
-  It 'geratener Name wird nur benutzt, wenn die Suche ihn findet' {
-    Mock Test-ChocoPackageExists { $false }
+  It 'geratener Name wird nur benutzt, wenn die Paketquelle ihn mit passendem Titel findet' {
+    Mock Get-ChocoFeedEntry { $null }
     $r = Invoke-MethodDownload -Program ([pscustomobject]@{ Key = 'nur ein name'; Name = 'Nur Ein Name' }) -Method 'choco' -Tools $tools -WorkDir $TestDrive
     $r.Ok | Should Be $false; $r.Retry | Should Be $false
-    Mock Test-ChocoPackageExists { $true }
+    Mock Get-ChocoFeedEntry { @{ Id = 'nureinname'; Title = 'Nur Ein Name' } }
     $r = Invoke-MethodDownload -Program ([pscustomobject]@{ Key = 'nur ein name'; Name = 'Nur Ein Name' }) -Method 'choco' -Tools $tools -WorkDir $TestDrive
     $r.Ok | Should Be $true; $r.Job.PackageId | Should Be 'nureinname'
+  }
+}
+
+Describe 'Chocolatey: geratene Namen absichern' {
+  Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
+  $tools = @{ Winget = $null; Choco = $null; ChocoInstallable = $true }
+  It 'rät nie aus Zahlen, kurzen oder allgemeinen ID-Teilen' {
+    foreach ($wid in 'RiotGames.Valorant.EU', 'Oracle.JDK.25', 'Python.Launcher', 'Foo.Bar.2015+', 'Foo.Tool.x64', 'Foo.Bar') {
+      $r = Get-ChocoPackageName -Program ([pscustomobject]@{ WingetId = $wid; Name = $wid })
+      if ($null -ne $r) { $r.Allowed | Should Be $false }
+    }
+  }
+  It 'erlaubt längere, spezifische ID-Teile' {
+    $r = Get-ChocoPackageName -Program ([pscustomobject]@{ WingetId = 'Moonsworth.LunarClient'; Name = 'Lunar Client (Minecraft)' })
+    $r.Name | Should Be 'lunarclient'; $r.Guessed | Should Be $true; $r.Allowed | Should Be $true
+  }
+  It 'unbrauchbarer ID-Teil: Name als Ersatz, wenn er taugt' {
+    $r = Get-ChocoPackageName -Program ([pscustomobject]@{ WingetId = 'Python.Launcher'; Name = 'Python Launcher' })
+    $r.Name | Should Be 'pythonlauncher'; $r.Allowed | Should Be $true
+  }
+  It 'allgemeiner ID-Teil -> choco ohne Netzwerk abgelehnt' {
+    Mock Get-ChocoFeedEntry { throw 'darf nicht laufen' }
+    Mock Test-ChocoPackageExists { throw 'darf nicht laufen' }
+    $p = [pscustomobject]@{ Key = 'riotgames.valorant.eu'; Name = 'VALORANT (EU) – bringt Riot Client + Vanguard mit'; WingetId = 'RiotGames.Valorant.EU' }
+    $r = Invoke-MethodDownload -Program $p -Method 'choco' -Tools $tools -WorkDir $TestDrive
+    $r.Ok | Should Be $false; $r.Retry | Should Be $false
+    Assert-MockCalled Get-ChocoFeedEntry -Scope It -Times 0 -Exactly
+  }
+  It 'Titel passt nicht zum Programm -> kein choco' {
+    Mock Get-ChocoFeedEntry { @{ Id = 'pythonlauncher'; Title = 'Devolutions Launcher' } }
+    $p = [pscustomobject]@{ Key = 'python.launcher'; Name = 'Python Launcher'; WingetId = 'Python.Launcher' }
+    $r = Invoke-MethodDownload -Program $p -Method 'choco' -Tools $tools -WorkDir $TestDrive
+    $r.Ok | Should Be $false; $r.Reason | Should Match 'passt nicht'
+  }
+  It 'Titel passt -> choco-install' {
+    Mock Get-ChocoFeedEntry { @{ Id = 'lunarclient'; Title = 'Lunar Client' } }
+    $p = [pscustomobject]@{ Key = 'moonsworth.lunarclient'; Name = 'Lunar Client (Minecraft)'; WingetId = 'Moonsworth.LunarClient' }
+    $r = Invoke-MethodDownload -Program $p -Method 'choco' -Tools $tools -WorkDir $TestDrive
+    $r.Ok | Should Be $true; $r.Job.PackageId | Should Be 'lunarclient'
+  }
+  It 'mit choco: zusätzlich choco search, Titel aus der Paketquelle' {
+    Mock Test-ChocoPackageExists { $false }
+    Mock Get-ChocoFeedEntry { @{ Id = 'lunarclient'; Title = 'Lunar Client' } }
+    $p = [pscustomobject]@{ Key = 'moonsworth.lunarclient'; Name = 'Lunar Client'; WingetId = 'Moonsworth.LunarClient' }
+    $r = Invoke-MethodDownload -Program $p -Method 'choco' -Tools @{ Choco = 'C:\c.exe' } -WorkDir $TestDrive
+    $r.Ok | Should Be $false
+    Assert-MockCalled Test-ChocoPackageExists -Scope It -Times 1 -ParameterFilter { $Name -eq 'lunarclient' -and $ChocoPath -eq 'C:\c.exe' }
+  }
+  It 'ChocoMap-Treffer umgeht Suche und Titelprüfung' {
+    Mock Get-ChocoFeedEntry { throw 'darf nicht laufen' }
+    Mock Test-ChocoPackageExists { throw 'darf nicht laufen' }
+    $p = [pscustomobject]@{ Key = 'spotify.spotify'; Name = 'Ganz anderer Name'; WingetId = 'Spotify.Spotify' }
+    $r = Invoke-MethodDownload -Program $p -Method 'choco' -Tools $tools -WorkDir $TestDrive
+    $r.Ok | Should Be $true; $r.Job.PackageId | Should Be 'spotify'
+    Assert-MockCalled Get-ChocoFeedEntry -Scope It -Times 0 -Exactly
+  }
+  It 'ChocoMap enthält bekannte Zuordnungen aus programme.txt' {
+    foreach ($pair in @(@('7zip.7zip', '7zip'), @('Git.Git', 'git'), @('Brave.Brave', 'brave'), @('Spotify.Spotify', 'spotify'),
+        @('EpicGames.EpicGamesLauncher', 'epicgameslauncher'), @('Logitech.GHUB', 'lghub'), @('Mozilla.Firefox', 'firefox'),
+        @('Google.Chrome', 'googlechrome'), @('Microsoft.PowerToys', 'powertoys'), @('Python.Python.3.12', 'python312'),
+        @('OpenJS.NodeJS.LTS', 'nodejs-lts'), @('EclipseAdoptium.Temurin.25.JDK', 'temurin25'))) {
+      $r = Get-ChocoPackageName -Program ([pscustomobject]@{ WingetId = $pair[0] })
+      $r.Name | Should Be $pair[1]; $r.Guessed | Should Be $false
+    }
+  }
+}
+
+Describe 'Chocolatey: Titel und Paketquelle' {
+  It 'Titelvergleich: gleich oder enthalten (ab 4 Zeichen)' {
+    Test-ChocoTitleMatch -Title '7-Zip' -ProgramName '7-Zip' | Should Be $true
+    Test-ChocoTitleMatch -Title 'Lunar Client' -ProgramName 'Lunar Client (Minecraft)' | Should Be $true
+    Test-ChocoTitleMatch -Title 'Devolutions Launcher' -ProgramName 'Python Launcher' | Should Be $false
+    Test-ChocoTitleMatch -Title 'EU' -ProgramName 'VALORANT (EU)' | Should Be $false
+    Test-ChocoTitleMatch -Title '' -ProgramName 'X' | Should Be $false
+  }
+  It 'liest Id und Titel aus dem Feed' {
+    Mock Get-WebText { "<feed><entry><id>https://community.chocolatey.org/api/v2/Packages(Id='steam',Version='1')</id><m:properties><d:Title>Steam &amp; Co</d:Title></m:properties></entry></feed>" }
+    $e = Get-ChocoFeedEntry -Name 'steam'
+    $e.Id | Should Be 'steam'; $e.Title | Should Be 'Steam & Co'
+  }
+  It 'anderes Paket im Feed zählt nicht' {
+    Mock Get-WebText { "<feed><entry><id>https://community.chocolatey.org/api/v2/Packages(Id='steamcmd',Version='1')</id><d:Title>SteamCMD</d:Title></entry></feed>" }
+    Get-ChocoFeedEntry -Name 'steam' | Should BeNullOrEmpty
+  }
+}
+
+Describe 'HTTPS bei jeder Weiterleitung' {
+  It 'folgt https-Weiterleitungen (auch relativ)' {
+    Mock Get-HttpResponseOnce {
+      switch ($Url) {
+        'https://a.example/x' { New-FakeResponse -Status 302 -Location 'https://b.example/y' }
+        'https://b.example/y' { New-FakeResponse -Status 301 -Location '/z' }
+        'https://b.example/z' { New-FakeResponse -Status 200 -Body ([Text.Encoding]::UTF8.GetBytes('ok')) }
+      }
+    }
+    $r = Invoke-HttpsRequest -Url 'https://a.example/x' -TimeoutSec 5
+    $r.Url | Should Be 'https://b.example/z'
+    [int]$r.Response.StatusCode | Should Be 200
+  }
+  It 'lehnt eine http-Weiterleitung ab' {
+    Mock Get-HttpResponseOnce { New-FakeResponse -Status 302 -Location 'http://evil.example/x' }
+    { Invoke-HttpsRequest -Url 'https://a.example/x' -TimeoutSec 5 } | Should Throw 'HTTPS'
+  }
+  It 'Get-WebText: http-Weiterleitung -> Fehler' {
+    Mock Get-HttpResponseOnce { New-FakeResponse -Status 301 -Location 'http://evil.example/feed' }
+    { Get-WebText -Url 'https://a.example/feed' } | Should Throw 'HTTPS'
+  }
+  It 'Get-WebText: liest Text über https-Weiterleitung' {
+    Mock Get-HttpResponseOnce {
+      if ($Url -eq 'https://a.example/p') { New-FakeResponse -Status 302 -Location 'https://cdn.example/p' }
+      else { New-FakeResponse -Status 200 -Body ([Text.Encoding]::UTF8.GetBytes('hallo')) }
+    }
+    Get-WebText -Url 'https://a.example/p' | Should Be 'hallo'
+  }
+  It 'Invoke-FileDownload: http-Weiterleitung -> Ok=$false, keine Dateien' {
+    Mock Get-HttpResponseOnce {
+      if ($Url -eq 'https://a.example/f.exe') { New-FakeResponse -Status 302 -Location 'https://b.example/f.exe' }
+      else { New-FakeResponse -Status 307 -Location 'http://evil.example/f.exe' }
+    }
+    $d = Join-Path $TestDrive 'f.exe'
+    $r = Invoke-FileDownload -Url 'https://a.example/f.exe' -Destination $d -TimeoutSec 5
+    $r.Ok | Should Be $false; $r.Reason | Should Match 'HTTPS'
+    Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
+  }
+  It 'Invoke-FileDownload: gestreamt, Fortschritt, erst am Ende umbenannt' {
+    $body = [byte[]](1..200)
+    Mock Get-HttpResponseOnce { New-FakeResponse -Status 200 -Body $body }
+    $d = Join-Path $TestDrive 'g.bin'
+    $seen = New-Object System.Collections.ArrayList
+    $r = Invoke-FileDownload -Url 'https://a.example/g.bin' -Destination $d -TimeoutSec 5 -OnProgress { param($p) [void]$seen.Add($p) }
+    $r.Ok | Should Be $true
+    (Get-Item $d).Length | Should Be 200
+    Test-Path "$d.part" | Should Be $false
+    $seen[$seen.Count - 1] | Should Be 100
+  }
+  It 'zu viele Weiterleitungen -> Fehler' {
+    Mock Get-HttpResponseOnce { New-FakeResponse -Status 302 -Location 'https://loop.example/x' }
+    { Invoke-HttpsRequest -Url 'https://loop.example/x' -TimeoutSec 5 } | Should Throw 'Weiterleitungen'
+  }
+}
+
+Describe 'Direktquellen: nur offizielle Hosts und erwarteter Signierer' {
+  It 'NVIDIA-Link auf fremdem Host wird ignoriert' {
+    Mock Get-WebText { '<a href="https://evil.example.com/NVIDIA_app_v11.0.1.163.exe">x</a> <a href="https://nvidia.com.evil.example/NVIDIA_app_v1.exe">y</a>' }
+    (Resolve-DirectSource -Program ([pscustomobject]@{ Name = 'NVIDIA App' })).Url | Should BeNullOrEmpty
+  }
+  It 'NVIDIA-Link auf *.nvidia.com wird genommen, mit ExpectedSigner' {
+    Mock Get-WebText { '<a href="https://evil.example.com/NVIDIA_app_v9.exe">x</a> <a href="https://us.download.nvidia.com/nvapp/client/11.0.1.163/NVIDIA_app_v11.0.1.163.exe">y</a>' }
+    $r = Resolve-DirectSource -Program ([pscustomobject]@{ Name = 'NVIDIA App' })
+    $r.Url | Should Be 'https://us.download.nvidia.com/nvapp/client/11.0.1.163/NVIDIA_app_v11.0.1.163.exe'
+    $r.ExpectedSigner | Should Be 'NVIDIA'
+  }
+  It 'eigene url: ohne ExpectedSigner' {
+    (Resolve-DirectSource -Program ([pscustomobject]@{ Name = 'NVIDIA App'; Url = 'https://example.com/a.exe' })).ExpectedSigner | Should BeNullOrEmpty
+  }
+  It 'Test-DownloadTrust prüft den erwarteten Signierer' {
+    (Test-DownloadTrust -Path "$env:windir\System32\notepad.exe" -Sha256 '' -ExpectedSigner 'Microsoft').Ok | Should Be $true
+    $r = Test-DownloadTrust -Path "$env:windir\System32\notepad.exe" -Sha256 '' -ExpectedSigner 'NVIDIA'
+    $r.Ok | Should Be $false; $r.Reason | Should Match 'NVIDIA'
+  }
+  It 'Tabellen-Download übergibt ExpectedSigner an die Prüfung' {
+    Mock Get-WebText { '<a href="https://us.download.nvidia.com/nvapp/NVIDIA_app_v11.exe">y</a>' }
+    Mock Invoke-FileDownload { Set-Content $Destination 'x'; @{ Ok = $true; Reason = '' } }
+    Mock Test-DownloadTrust { @{ Ok = $true; Reason = '' } }
+    $r = Invoke-MethodDownload -Program ([pscustomobject]@{ Key = 'nvidia app'; Name = 'NVIDIA App' }) -Method 'direct' -Tools @{} -WorkDir $TestDrive
+    $r.Ok | Should Be $true; $r.Job.Arguments | Should Be '-s'
+    Assert-MockCalled Test-DownloadTrust -Scope It -Times 1 -Exactly -ParameterFilter { $ExpectedSigner -eq 'NVIDIA' }
+  }
+  It 'eigene url: Prüfung ohne ExpectedSigner' {
+    Mock Invoke-FileDownload { Set-Content $Destination 'x'; @{ Ok = $true; Reason = '' } }
+    Mock Test-DownloadTrust { @{ Ok = $true; Reason = '' } }
+    $r = Invoke-MethodDownload -Program ([pscustomobject]@{ Key = 'e'; Name = 'E'; Url = 'https://example.com/e.exe' }) -Method 'direct' -Tools @{} -WorkDir $TestDrive
+    $r.Ok | Should Be $true
+    Assert-MockCalled Test-DownloadTrust -Scope It -Times 1 -Exactly -ParameterFilter { [string]::IsNullOrEmpty($ExpectedSigner) }
   }
 }
 

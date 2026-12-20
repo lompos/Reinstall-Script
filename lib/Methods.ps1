@@ -8,9 +8,26 @@
 # Programme, die nicht als Admin installiert werden duerfen (laufen per Invoke-AsLimitedUser)
 $Script:NonAdminPackages = @('Spotify.Spotify')
 
-# Chocolatey-Paketnamen, die vom letzten Teil der winget-ID abweichen (oder zur Sicherheit fest hinterlegt sind).
-# Eintraege hier gelten als bekannt und werden ohne "choco search" benutzt.
+# Bekannte Chocolatey-Paketnamen (alle am 20.12.2026 in der Paketquelle mit passendem Titel geprueft).
+# Eintraege hier werden ohne Suche und Titelpruefung benutzt. Unsicher -> kein Eintrag (choco wird dann nur mit
+# geprueftem geratenem Namen benutzt).
 $Script:ChocoMap = @{
+  '7zip.7zip'                         = '7zip'
+  'Git.Git'                           = 'git'
+  'Brave.Brave'                       = 'brave'
+  'Spotify.Spotify'                   = 'spotify'
+  'Mozilla.Firefox'                   = 'firefox'
+  'Google.Chrome'                     = 'googlechrome'
+  'Microsoft.PowerToys'               = 'powertoys'
+  'EpicGames.EpicGamesLauncher'       = 'epicgameslauncher'
+  'Logitech.GHUB'                     = 'lghub'
+  'Elgato.StreamDeck'                 = 'streamdeck'
+  'ViGEm.ViGEmBus'                    = 'vigembus'
+  'Gyan.FFmpeg'                       = 'ffmpeg'
+  'EclipseAdoptium.Temurin.25.JDK'    = 'temurin25'
+  'Microsoft.XNARedist'               = 'xna'
+  'Microsoft.VSTOR'                   = 'vstor2010'
+  'CreativeTechnology.OpenAL'         = 'openal'
   'Microsoft.VisualStudioCode'        = 'vscode'
   'Valve.Steam'                       = 'steam'
   'Discord.Discord'                   = 'discord'
@@ -36,13 +53,17 @@ $Script:ChocoMap = @{
 # Offizielle Direktquellen fuer Programme ohne winget/Choco. Schluessel = Name oder ID in Kleinbuchstaben.
 # Url = fester Link, Resolver = Funktionsname, der den aktuellen Link ermittelt, ManualUrl = Hinweis fuer "Manuell noetig".
 $Script:DirectSources = @{
-  'nvidia app'    = @{ Resolver = 'Resolve-NvidiaAppUrl'; Args = '-s'; ManualUrl = 'https://www.nvidia.com/de-de/software/nvidia-app/' }
+  'nvidia app'    = @{ Resolver = 'Resolve-NvidiaAppUrl'; Args = '-s'; ExpectedSigner = 'NVIDIA'; ManualUrl = 'https://www.nvidia.com/de-de/software/nvidia-app/' }
   'amd chipset'   = @{ ManualUrl = 'https://www.amd.com/de/support/download/drivers.html' }
   'realtek audio' = @{ ManualUrl = 'Support-Seite deines Mainboard-Herstellers (Realtek-Audiotreiber passend zum Mainboard dort laden)' }
 }
 
 $Script:WingetIdPattern   = '^[A-Za-z0-9][\w.+-]*$'
 $Script:ChocoNamePattern  = '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+# Aus diesen (oder Zahlen-/kurzen) Teilen wird nie ein choco-Paketname geraten
+$Script:ChocoGuessBlocklist = @('x64', 'x86', 'arm64', 'eu', 'na', 'lts', 'jdk', 'jre', 'sdk', 'cli', 'app', 'apps', 'client', 'launcher',
+  'runtime', 'desktop', 'preview', 'beta', 'stable', 'community', 'free', 'pro', 'setup', 'installer')
+$Script:MaxRedirects      = 10
 $Script:DefaultSuccess    = [int[]]@(0, 3010, 1641)
 $Script:MethodsUserAgent  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ReinstallScript/1.0'
 
@@ -340,23 +361,34 @@ function New-PercentProgressCallback {
 # ---------------------------------------------------------------- Download und Vertrauen
 
 function Test-DownloadTrust {
-  <# Mit Sha256: Hash-Vergleich. Sonst: gueltige Authenticode-Signatur. ZIP ohne Sha256 ist nie ok. #>
-  param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyString()][string]$Sha256)
+  <# Mit Sha256: Hash-Vergleich. Sonst: gueltige Authenticode-Signatur. ZIP ohne Sha256 ist nie ok.
+     -ExpectedSigner (Direktquellen-Tabelle): Signatur muss gueltig sein UND der Signierer diesen Text enthalten. #>
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [AllowNull()][AllowEmptyString()][string]$Sha256,
+    [AllowNull()][AllowEmptyString()][string]$ExpectedSigner
+  )
   try {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Ok = $false; Reason = 'Datei fehlt' } }
+    $hashOk = $false
     if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
       $h = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
-      if ($h -eq $Sha256.Trim()) { return @{ Ok = $true; Reason = 'SHA256 stimmt' } }
-      return @{ Ok = $false; Reason = 'SHA256 stimmt nicht überein' }
+      if ($h -ne $Sha256.Trim()) { return @{ Ok = $false; Reason = 'SHA256 stimmt nicht überein' } }
+      if (-not $ExpectedSigner) { return @{ Ok = $true; Reason = 'SHA256 stimmt' } }
+      $hashOk = $true
     }
-    if ([System.IO.Path]::GetExtension($Path) -eq '.zip') { return @{ Ok = $false; Reason = 'ZIP ohne sha256 kann nicht geprüft werden' } }
+    if (-not $hashOk -and [System.IO.Path]::GetExtension($Path) -eq '.zip') { return @{ Ok = $false; Reason = 'ZIP ohne sha256 kann nicht geprüft werden' } }
     $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
-    if ([string]$sig.Status -eq 'Valid') {
-      $who = ''
-      if ($sig.SignerCertificate) { $who = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) }
-      return @{ Ok = $true; Reason = ('Signatur gültig ({0})' -f $who) }
+    if ([string]$sig.Status -ne 'Valid') { return @{ Ok = $false; Reason = ('Signatur ungültig ({0})' -f $sig.Status) } }
+    $who = ''; $subject = ''
+    if ($sig.SignerCertificate) {
+      $who = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+      $subject = [string]$sig.SignerCertificate.Subject
     }
-    return @{ Ok = $false; Reason = ('Signatur ungültig ({0})' -f $sig.Status) }
+    if ($ExpectedSigner -and $subject.IndexOf($ExpectedSigner, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+      return @{ Ok = $false; Reason = ("Signiert von '{0}', erwartet '{1}'" -f $who, $ExpectedSigner) }
+    }
+    return @{ Ok = $true; Reason = ('Signatur gültig ({0})' -f $who) }
   } catch {
     return @{ Ok = $false; Reason = ('Prüfung fehlgeschlagen: ' + $_.Exception.Message) }
   }
@@ -366,9 +398,42 @@ function Enable-MethodsTls12 {
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 }
 
+function Get-HttpResponseOnce {
+  # Eine einzelne GET-Anfrage OHNE automatische Weiterleitung (eigene Funktion, damit Tests sie ersetzen koennen).
+  param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 30, [int]$ReadWriteTimeoutSec = 60, [switch]$Decompress)
+  Enable-MethodsTls12
+  $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Url)
+  $req.Method = 'GET'
+  $req.UserAgent = $Script:MethodsUserAgent
+  $req.AllowAutoRedirect = $false
+  $req.Timeout = $TimeoutSec * 1000
+  $req.ReadWriteTimeout = $ReadWriteTimeoutSec * 1000
+  if ($Decompress) { $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate }
+  return $req.GetResponse()
+}
+
+function Invoke-HttpsRequest {
+  <# GET mit selbst verfolgten Weiterleitungen (max. $Script:MaxRedirects): jede Station muss https:// sein, sonst
+     Exception. Rueckgabe: @{ Response; Url } (Response offen, Aufrufer schliesst sie). #>
+  param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 30, [int]$ReadWriteTimeoutSec = 60, [switch]$Decompress)
+  $current = $Url
+  for ($hop = 0; $hop -le $Script:MaxRedirects; $hop++) {
+    if ($current -notmatch '^https://') { throw ('Weiterleitung auf eine Nicht-HTTPS-Adresse abgelehnt: {0}' -f $current) }
+    $resp = Get-HttpResponseOnce -Url $current -TimeoutSec $TimeoutSec -ReadWriteTimeoutSec $ReadWriteTimeoutSec -Decompress:$Decompress
+    $code = [int]$resp.StatusCode
+    if ($code -lt 300 -or $code -ge 400) { return @{ Response = $resp; Url = $current } }
+    $location = ''
+    try { $location = [string]$resp.Headers['Location'] } catch { }
+    try { $resp.Close() } catch { }
+    if (-not $location) { throw ('Weiterleitung ohne Ziel ({0})' -f $code) }
+    $current = (New-Object System.Uri ([System.Uri]$current), $location).AbsoluteUri
+  }
+  throw ('Zu viele Weiterleitungen (mehr als {0})' -f $Script:MaxRedirects)
+}
+
 function Invoke-FileDownload {
-  <# Laedt eine Datei per HTTPS gestreamt nach <Destination>.part und benennt erst bei Erfolg um.
-     Bei Fehler/Abbruch wird die .part-Datei geloescht. Rueckgabe: @{ Ok; Reason }. #>
+  <# Laedt eine Datei per HTTPS gestreamt nach <Destination>.part und benennt erst bei Erfolg um. Weiterleitungen nur
+     auf https://. Bei Fehler/Abbruch wird die .part-Datei geloescht. Rueckgabe: @{ Ok; Reason }. #>
   param(
     [Parameter(Mandatory)][string]$Url,
     [Parameter(Mandatory)][string]$Destination,
@@ -381,17 +446,9 @@ function Invoke-FileDownload {
   $ok = $false; $reason = ''
   $resp = $null; $src = $null; $dst = $null
   try {
-    Enable-MethodsTls12
     $dir = Split-Path -Parent $Destination
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Url)
-    $req.Method = 'GET'
-    $req.UserAgent = $Script:MethodsUserAgent
-    $req.AllowAutoRedirect = $true
-    $req.Timeout = [int]([Math]::Max(10, [Math]::Min($TimeoutSec, 120)) * 1000)
-    $req.ReadWriteTimeout = 60000
-    $resp = $req.GetResponse()
-    if ($resp.ResponseUri.Scheme -ne 'https') { $reason = 'Weiterleitung auf eine Nicht-HTTPS-Adresse'; throw $reason }
+    $resp = (Invoke-HttpsRequest -Url $Url -TimeoutSec ([Math]::Max(10, [Math]::Min($TimeoutSec, 120))) -ReadWriteTimeoutSec 60).Response
     $total = [long]$resp.ContentLength
     if ($total -gt 0) {
       $root = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Destination))
@@ -429,20 +486,14 @@ function Invoke-FileDownload {
 }
 
 function Get-WebText {
-  # Laedt eine HTTPS-Seite als Text. Wirft bei Fehlern.
+  # Laedt eine HTTPS-Seite als Text (Weiterleitungen nur auf https://). Wirft bei Fehlern.
   param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 30)
   if ($Url -notmatch '^https://') { throw 'Nur HTTPS ist erlaubt' }
-  Enable-MethodsTls12
-  $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Url)
-  $req.UserAgent = $Script:MethodsUserAgent
-  $req.Timeout = $TimeoutSec * 1000
-  $req.ReadWriteTimeout = $TimeoutSec * 1000
-  $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
-  $resp = $req.GetResponse()
+  $resp = (Invoke-HttpsRequest -Url $Url -TimeoutSec $TimeoutSec -ReadWriteTimeoutSec $TimeoutSec -Decompress).Response
   try {
     $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
-    return $reader.ReadToEnd()
-  } finally { $resp.Close() }
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+  } finally { try { $resp.Close() } catch { } }
 }
 
 # ---------------------------------------------------------------- Direktquellen
@@ -465,10 +516,10 @@ function Resolve-GitHubReleaseAsset {
 }
 
 function Resolve-NvidiaAppUrl {
-  # Sucht auf der Herstellerseite den aktuellen Link https://...NVIDIA_app_v....exe
+  # Sucht auf der Herstellerseite den aktuellen Link https://<...>.nvidia.com/...NVIDIA_app_v....exe (nur NVIDIA-Hosts)
   $page = 'https://www.nvidia.com/de-de/software/nvidia-app/'
   try { $html = Get-WebText -Url $page -TimeoutSec 30 } catch { return $null }
-  $m = [regex]::Match([string]$html, 'https://[^"''\s<>]+?NVIDIA_app_v[^"''\s<>]*?\.exe', 'IgnoreCase')
+  $m = [regex]::Match([string]$html, 'https://(?:[a-z0-9-]+\.)*nvidia\.com/[^"''\s<>]*?NVIDIA_app_v[^"''\s<>/]*?\.exe', 'IgnoreCase')
   if ($m.Success) { return $m.Value }
   return $null
 }
@@ -492,14 +543,15 @@ function Test-HasDirectSource {
 }
 
 function Resolve-DirectSource {
-  <# @{ Url; Args; ManualUrl } oder $null. Program.Url hat Vorrang vor der Tabelle. Ruft ggf. den Resolver (Netzwerk) auf. #>
+  <# @{ Url; Args; ManualUrl; ExpectedSigner } oder $null. Program.Url hat Vorrang vor der Tabelle (dann ohne
+     ExpectedSigner: jede gueltige Signatur oder sha256). Ruft ggf. den Resolver (Netzwerk) auf. #>
   param([Parameter(Mandatory)]$Program)
   $entry = Get-DirectSourceEntry -Program $Program
   $url = [string]$Program.Url
   if ($url -notmatch '^https://') { $url = '' }
   if (-not $url -and $null -eq $entry) { return $null }
 
-  $result = @{ Url = $null; Args = ''; ManualUrl = $null }
+  $result = @{ Url = $null; Args = ''; ManualUrl = $null; ExpectedSigner = $null }
   if ($null -ne $entry) { $result.ManualUrl = $entry.ManualUrl }
   if ($url) {
     $result.Url = $url
@@ -509,6 +561,7 @@ function Resolve-DirectSource {
   }
   $result.Args = [string]$entry.Args
   if ([string]$Program.Args) { $result.Args = [string]$Program.Args }
+  $result.ExpectedSigner = $entry.ExpectedSigner
   if ($entry.Url) { $result.Url = [string]$entry.Url }
   elseif ($entry.Resolver) {
     $u = $null
@@ -520,23 +573,79 @@ function Resolve-DirectSource {
 
 # ---------------------------------------------------------------- Methoden-Kette
 
+function Test-ChocoGuessAllowed {
+  # Aus Zahlen, Teilen unter 4 Zeichen und allgemeinen Woertern wird nie ein Paketname geraten.
+  param([AllowNull()][AllowEmptyString()][string]$Name)
+  if ([string]::IsNullOrEmpty($Name) -or $Name.Length -lt 4) { return $false }
+  if ($Name -notmatch '[a-z]') { return $false }
+  if ($Name -notmatch $Script:ChocoNamePattern) { return $false }
+  return -not ($Script:ChocoGuessBlocklist -contains $Name)
+}
+
 function Get-ChocoPackageName {
-  <# @{ Name; Guessed } oder $null. ChocoId > ChocoMap[WingetId] > letzter ID-Teil > Name ohne Leerzeichen. #>
+  <# @{ Name; Guessed; Allowed } oder $null. ChocoId > ChocoMap[WingetId] > letzter ID-Teil > Name ohne Leerzeichen.
+     Geratene Namen: Allowed=$false, wenn weder ID-Teil noch Name taugen (siehe Test-ChocoGuessAllowed); die
+     Download-Phase benutzt sie dann nicht und prueft erlaubte zusaetzlich am Paket-Titel. #>
   param([Parameter(Mandatory)]$Program)
   $chocoId = ([string]$Program.ChocoId).Trim()
   $wid = ([string]$Program.WingetId).Trim()
   $name = ([string]$Program.Name).Trim()
-  $cand = $null; $guessed = $false
-  if ($chocoId) { $cand = $chocoId }
-  elseif ($wid -and $Script:ChocoMap.ContainsKey($wid)) { $cand = $Script:ChocoMap[$wid] }
-  elseif ($wid) { $cand = @($wid.Split('.') | Where-Object { $_ })[-1].ToLowerInvariant(); $guessed = $true }
-  elseif ($name) { $cand = ($name -replace '\s', '').ToLowerInvariant(); $guessed = $true }
-  if (-not $cand -or $cand -notmatch $Script:ChocoNamePattern) { return $null }
-  return @{ Name = $cand; Guessed = $guessed }
+  if ($chocoId) { $known = $chocoId }
+  elseif ($wid -and $Script:ChocoMap.ContainsKey($wid)) { $known = $Script:ChocoMap[$wid] }
+  else { $known = $null }
+  if ($known) {
+    if ($known -notmatch $Script:ChocoNamePattern) { return $null }
+    return @{ Name = $known; Guessed = $false; Allowed = $true }
+  }
+  $fromName = ''
+  if ($name -and $name -ne $wid) { $fromName = ($name -replace '\s', '').ToLowerInvariant() }
+  $cands = @()
+  if ($wid) { $cands += @($wid.Split('.') | Where-Object { $_ })[-1].ToLowerInvariant() }
+  if ($fromName) { $cands += $fromName }
+  foreach ($c in $cands) { if (Test-ChocoGuessAllowed $c) { return @{ Name = $c; Guessed = $true; Allowed = $true } } }
+  foreach ($c in $cands) { if ($c -match $Script:ChocoNamePattern) { return @{ Name = $c; Guessed = $true; Allowed = $false } } }
+  return $null
+}
+
+function ConvertTo-MatchKey {
+  param([AllowNull()][AllowEmptyString()][string]$Text)
+  return (([string]$Text).ToLowerInvariant() -replace '[^a-z0-9]', '')
+}
+
+function Test-ChocoTitleMatch {
+  # Titel des Pakets passt zum Programmnamen: gleich oder einer enthaelt den anderen (kuerzerer mind. 4 Zeichen),
+  # beide auf Kleinbuchstaben/Ziffern reduziert.
+  param([AllowNull()][AllowEmptyString()][string]$Title, [AllowNull()][AllowEmptyString()][string]$ProgramName)
+  $a = ConvertTo-MatchKey $Title
+  $b = ConvertTo-MatchKey $ProgramName
+  if (-not $a -or -not $b) { return $false }
+  if ($a -eq $b) { return $true }
+  if ($a.Length -le $b.Length) { $short = $a; $long = $b } else { $short = $b; $long = $a }
+  return ($short.Length -ge 4 -and $long.Contains($short))
+}
+
+function Get-ChocoFeedEntry {
+  <# Sucht das Paket mit genau diesem Namen in der offiziellen Chocolatey-Paketquelle (HTTPS).
+     Rueckgabe: @{ Id; Title } oder $null (nicht gefunden oder offline). #>
+  param([Parameter(Mandatory)][string]$Name)
+  if ($Name -notmatch $Script:ChocoNamePattern) { return $null }
+  $xml = $null
+  try { $xml = Get-WebText -Url ("https://community.chocolatey.org/api/v2/FindPackagesById()?id='{0}'" -f $Name) -TimeoutSec 30 } catch { return $null }
+  foreach ($part in ([string]$xml -split '<entry\b')) {
+    $id = [regex]::Match($part, "Packages\(Id='([^']+)'")
+    if (-not $id.Success -or $id.Groups[1].Value -ne $Name) { continue }
+    $t = [regex]::Match($part, '<d:Title>([^<]*)</d:Title>')
+    $title = ''
+    if ($t.Success) { $title = [System.Net.WebUtility]::HtmlDecode($t.Groups[1].Value) }
+    return @{ Id = $id.Groups[1].Value; Title = $title }
+  }
+  return $null
 }
 
 function Get-MethodChain {
-  <# Reihenfolge der Methoden fuer ein Programm: winget, choco, direct (nur die moeglichen). Ohne Netzwerk. #>
+  <# Reihenfolge der Methoden fuer ein Programm: winget, choco, direct (nur die moeglichen). Ohne Netzwerk.
+     choco steht drin, sobald es einen Paketnamen-Kandidaten gibt; ob ein geratener Name wirklich benutzt wird
+     (Allowed, Suche, Titel), entscheidet erst Invoke-MethodDownload. #>
   param([Parameter(Mandatory)]$Program, [AllowNull()][hashtable]$Tools)
   if ($null -eq $Tools) { $Tools = @{} }
   $chain = New-Object System.Collections.Generic.List[string]
@@ -559,12 +668,7 @@ function Test-ChocoPackageExists {
     }
     return $false
   }
-  $xml = $null
-  try { $xml = Get-WebText -Url ("https://community.chocolatey.org/api/v2/FindPackagesById()?id='{0}'" -f $Name) -TimeoutSec 30 } catch { return $false }
-  foreach ($m in [regex]::Matches([string]$xml, "Packages\(Id='([^']+)'")) {
-    if ($m.Groups[1].Value -eq $Name) { return $true }
-  }
-  return $false
+  return ($null -ne (Get-ChocoFeedEntry -Name $Name))
 }
 
 function Resolve-WingetIdByName {
@@ -688,8 +792,16 @@ function Invoke-ChocoMethodDownload {
   if (-not ($Tools.Choco -or $Tools.ChocoInstallable)) { return New-DownloadResult -Ok $false -Reason 'Chocolatey ist nicht verfügbar' }
   $pkg = Get-ChocoPackageName -Program $Program
   if ($null -eq $pkg) { return New-DownloadResult -Ok $false -Reason 'Chocolatey: kein gültiger Paketname' }
-  if ($pkg.Guessed -and -not (Test-ChocoPackageExists -Name $pkg.Name -ChocoPath ([string]$Tools.Choco))) {
-    return New-DownloadResult -Ok $false -Reason ("Chocolatey: kein Paket '{0}' gefunden" -f $pkg.Name)
+  if ($pkg.Guessed) {
+    # Geratener Name: nur spezifische Namen, das Paket muss existieren und sein Titel zum Programm passen
+    if (-not $pkg.Allowed) { return New-DownloadResult -Ok $false -Reason ("Chocolatey: aus '{0}' wird kein Paketname geraten" -f $pkg.Name) }
+    $notFound = New-DownloadResult -Ok $false -Reason ("Chocolatey: kein Paket '{0}' gefunden" -f $pkg.Name)
+    if ($Tools.Choco -and -not (Test-ChocoPackageExists -Name $pkg.Name -ChocoPath ([string]$Tools.Choco))) { return $notFound }
+    $entry = Get-ChocoFeedEntry -Name $pkg.Name
+    if ($null -eq $entry) { return $notFound }
+    if (-not (Test-ChocoTitleMatch -Title $entry.Title -ProgramName ([string]$Program.Name))) {
+      return New-DownloadResult -Ok $false -Reason ("Chocolatey-Paket '{0}' ({1}) passt nicht zu '{2}'" -f $pkg.Name, $entry.Title, $Program.Name)
+    }
   }
   Set-MethodProgress -State $State -Key $Key -Percent 100
   $job = New-InstallJob -Key $Key -Method 'choco' -Kind 'choco-install' -AsLimitedUser $false -PackageId $pkg.Name
@@ -714,7 +826,7 @@ function Invoke-DirectMethodDownload {
   Write-Log -Message ("Direktdownload {0} -> {1}" -f $src.Url, $dest)
   $dl = Invoke-FileDownload -Url $src.Url -Destination $dest -TimeoutSec $TimeoutSec -OnProgress (New-PercentProgressCallback -State $State -Key $Key)
   if (-not $dl.Ok) { return New-DownloadResult -Ok $false -Reason $dl.Reason -Retry $true }
-  $trust = Test-DownloadTrust -Path $dest -Sha256 ([string]$Program.Sha256)
+  $trust = Test-DownloadTrust -Path $dest -Sha256 ([string]$Program.Sha256) -ExpectedSigner ([string]$src.ExpectedSigner)
   if (-not $trust.Ok) {
     Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
     return New-DownloadResult -Ok $false -Reason ('Nicht vertrauenswürdig: ' + $trust.Reason)
