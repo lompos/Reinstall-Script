@@ -97,8 +97,11 @@ function Invoke-PowerShellScript {
 
 function Invoke-HttpProbe {
   <# GET auf eine URL mit hartem Gesamt-Timeout (auch fuer DNS/Verbindungsaufbau). Der Body wird nie gelesen.
-     Jede HTTP-Antwort (auch 4xx/5xx) zaehlt als erreichbar. Rueckgabe: @{ Ok; StatusCode; Date; Error } #>
-  param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 10)
+     Jede HTTP-Antwort (auch 4xx/5xx) zaehlt als erreichbar. Ebenso TLS-Vertrauensfehler (TrustFailure/SecureChannelFailure):
+     der Server ist erreichbar, typisches Symptom einer falschen Uhr - Ok=$true, StatusCode 0, Error gesetzt, TlsError=$true.
+     -NoRedirect: Weiterleitungen nicht folgen (die 3xx-Antwort selbst liefert den Date-Header).
+     Rueckgabe: @{ Ok; StatusCode; Date; Error; TlsError } #>
+  param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = 10, [switch]$NoRedirect)
   $req = $null; $resp = $null
   try {
     $req = [System.Net.HttpWebRequest]::Create($Url)
@@ -107,14 +110,14 @@ function Invoke-HttpProbe {
     $req.ReadWriteTimeout = $TimeoutSec * 1000
     $req.UserAgent = 'ReinstallScript'
     $req.KeepAlive = $false
-    $req.AllowAutoRedirect = $true
+    $req.AllowAutoRedirect = (-not $NoRedirect)
     $task = $req.GetResponseAsync()
     if (-not $task.Wait($TimeoutSec * 1000)) {
       try { $req.Abort() } catch { }
-      return @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout' }
+      return @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout'; TlsError = $false }
     }
     $resp = $task.Result
-    return @{ Ok = $true; StatusCode = [int]$resp.StatusCode; Date = $resp.Headers['Date']; Error = '' }
+    return @{ Ok = $true; StatusCode = [int]$resp.StatusCode; Date = $resp.Headers['Date']; Error = ''; TlsError = $false }
   } catch {
     # Task.Wait wirft MethodInvocationException -> AggregateException -> WebException: Kette bis zur WebException ablaufen
     $ex = $_.Exception
@@ -127,23 +130,37 @@ function Invoke-HttpProbe {
     }
     if ($web -and $web.Response) {
       $r = $web.Response
-      try { return @{ Ok = $true; StatusCode = [int]$r.StatusCode; Date = $r.Headers['Date']; Error = '' } } finally { try { $r.Close() } catch { } }
+      try { return @{ Ok = $true; StatusCode = [int]$r.StatusCode; Date = $r.Headers['Date']; Error = ''; TlsError = $false } } finally { try { $r.Close() } catch { } }
     }
     $msg = if ($web) { $web.Message } else { $last.Message }
-    return @{ Ok = $false; StatusCode = 0; Date = $null; Error = $msg }
+    if ($web -and ($web.Status -eq [System.Net.WebExceptionStatus]::TrustFailure -or $web.Status -eq [System.Net.WebExceptionStatus]::SecureChannelFailure)) {
+      return @{ Ok = $true; StatusCode = 0; Date = $null; Error = ('TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit prüfen): ' + $msg); TlsError = $true }
+    }
+    return @{ Ok = $false; StatusCode = 0; Date = $null; Error = $msg; TlsError = $false }
   } finally {
     if ($resp) { try { $resp.Close() } catch { } }
   }
 }
 
 function Get-RemoteUtcTime {
-  <# Liest den HTTP-Date-Header von https://www.microsoft.com, Rueckgabe UTC-[DateTime] oder $null. #>
+  <# Liest den HTTP-Date-Header von https://www.microsoft.com. Scheitert das (z.B. TLS-Vertrauensfehler bei falscher Uhr),
+     Fallback auf http://www.microsoft.com ohne Weiterleitung (der Date-Header der 301-Antwort genuegt; nichts aus der
+     Antwort wird ausgewertet oder ausgefuehrt). Rueckgabe UTC-[DateTime] oder $null. #>
   param([int]$TimeoutSec = 10)
-  $r = Invoke-HttpProbe -Url 'https://www.microsoft.com' -TimeoutSec $TimeoutSec
-  if (-not $r -or -not $r.Ok -or [string]::IsNullOrWhiteSpace([string]$r.Date)) { return $null }
-  $dt = [DateTime]::MinValue
   $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
-  if ([DateTime]::TryParse([string]$r.Date, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) { return $dt }
+  $probes = @(
+    @{ Url = 'https://www.microsoft.com'; NoRedirect = $false },
+    @{ Url = 'http://www.microsoft.com'; NoRedirect = $true }
+  )
+  foreach ($p in $probes) {
+    $r = $null
+    try {
+      if ($p.NoRedirect) { $r = Invoke-HttpProbe -Url $p.Url -TimeoutSec $TimeoutSec -NoRedirect } else { $r = Invoke-HttpProbe -Url $p.Url -TimeoutSec $TimeoutSec }
+    } catch { $r = $null }
+    if (-not $r -or -not $r.Ok -or [string]::IsNullOrWhiteSpace([string]$r.Date)) { continue }
+    $dt = [DateTime]::MinValue
+    if ([DateTime]::TryParse([string]$r.Date, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) { return $dt }
+  }
   return $null
 }
 
@@ -206,8 +223,10 @@ function Test-InternetConnection {
   foreach ($u in $urls) {
     $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
     if ($r -and $r.Ok) {
-      $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message 'Verbindung ok'
-      Write-Log -Message ('Prereq Internet: ok ({0})' -f $u)
+      $msg = 'Verbindung ok'
+      if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }
+      $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message $msg
+      Write-Log -Message ('Prereq Internet: {0} ({1}) {2}' -f $msg, $u, $r.Error)
       return $item
     }
     Write-Log -Message ('Prereq Internet: {0} nicht erreichbar ({1})' -f $u, $(if ($r) { $r.Error } else { '?' })) -Level Warn
@@ -313,26 +332,36 @@ function Test-PendingReboot {
 # ---------------------------------------------------------------- winget
 
 function Find-WorkingWinget {
-  <# Sucht winget (Get-Command, WindowsApps-Alias, App-Installer-Paket). Funktionsfaehig = --version liefert eine Version.
-     Rueckgabe: @{ Path; Version } oder $null. #>
+  <# Sucht winget (Get-Command, WindowsApps-Alias, App-Installer-Pakete aller Benutzer inkl. nur bereitgestellter).
+     Funktionsfaehig = --version liefert eine Version. Wirft nie: ein unerwarteter Fehler bei einem Kandidaten
+     ueberspringt nur diesen. Rueckgabe: @{ Path; Version } oder $null. #>
   $candidates = @()
-  $cmd = Get-Command -Name 'winget' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($cmd) {
-    $src = $cmd.Source
-    if ([string]::IsNullOrEmpty($src)) { $src = $cmd.Path }
-    if ($src) { $candidates += [string]$src }
-  }
-  $alias = Join-Path (Get-WindowsAppsDir) 'winget.exe'
-  if (Test-Path -LiteralPath $alias) { $candidates += $alias }
-  $pkg = $null
-  try { $pkg = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
-  if ($pkg -and $pkg.InstallLocation) {
-    $p = Join-Path $pkg.InstallLocation 'winget.exe'
-    if (Test-Path -LiteralPath $p) { $candidates += $p }
-  }
-  foreach ($c in ($candidates | Select-Object -Unique)) {
-    $v = Get-WingetVersion -WingetPath $c
-    if ($v) { return @{ Path = $c; Version = $v } }
+  try {
+    $cmd = Get-Command -Name 'winget' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+      $src = $cmd.Source
+      if ([string]::IsNullOrEmpty($src)) { $src = $cmd.Path }
+      if ($src) { $candidates += [string]$src }
+    }
+  } catch { Write-Log -Message ('winget-Suche (Get-Command): {0}' -f $_.Exception.Message) -Level Warn }
+  try {
+    $alias = Join-Path (Get-WindowsAppsDir) 'winget.exe'
+    if (Test-Path -LiteralPath $alias) { $candidates += $alias }
+  } catch { Write-Log -Message ('winget-Suche (Alias): {0}' -f $_.Exception.Message) -Level Warn }
+  try {
+    $pkgs = @()
+    try { $pkgs = @(Get-AppxPackage -AllUsers -Name 'Microsoft.DesktopAppInstaller' -ErrorAction Stop) }
+    catch { $pkgs = @(Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue) }
+    foreach ($pkg in @($pkgs | Where-Object { $_ -and $_.InstallLocation } | Sort-Object -Property Version -Descending)) {
+      $p = Join-Path $pkg.InstallLocation 'winget.exe'
+      if (Test-Path -LiteralPath $p) { $candidates += $p }
+    }
+  } catch { Write-Log -Message ('winget-Suche (Appx): {0}' -f $_.Exception.Message) -Level Warn }
+  foreach ($c in @($candidates | Select-Object -Unique)) {
+    try {
+      $v = Get-WingetVersion -WingetPath $c
+      if ($v) { return @{ Path = $c; Version = $v } }
+    } catch { Write-Log -Message ('winget-Kandidat {0}: {1}' -f $c, $_.Exception.Message) -Level Warn }
   }
   return $null
 }
@@ -395,7 +424,19 @@ function Install-WingetViaAppx {
 function Initialize-Winget {
   <# Findet winget oder richtet es ein. Rueckgabe: @{ Item; Path; Version }; Path = $null, wenn nicht herstellbar.
      Zu alt = unter 1.8 (kein 'winget download'): Einrichtungsversuch, bei Misserfolg bleibt das alte winget nutzbar
-     (Pakete laufen dann per 'winget install'). -DryRun: nur suchen und melden. #>
+     (Pakete laufen dann per 'winget install'). -DryRun: nur suchen und melden. Wirft nie: ein unerwarteter Fehler
+     wird zur Warnung (Path = $null). #>
+  param([switch]$DryRun)
+  try {
+    return (Initialize-WingetCore -DryRun:$DryRun)
+  } catch {
+    $msg = 'Warnung: winget-Einrichtung unerwartet fehlgeschlagen (' + $_.Exception.Message + ') – nur Choco/Direkt'
+    Write-Log -Message ('Prereq winget: {0}' -f $msg) -Level Warn
+    return @{ Item = (New-PrereqItem -Name 'winget' -Status 'Manuell nötig' -Progress 100 -Message $msg); Path = $null; Version = $null }
+  }
+}
+
+function Initialize-WingetCore {
   param([switch]$DryRun)
   $name = 'winget'
   $result = @{ Item = $null; Path = $null; Version = $null }
@@ -426,19 +467,25 @@ function Initialize-Winget {
   else {
     if ($found) { Write-Log -Message ('winget {0} ist älter als 1.8 - versuche Aktualisierung' -f $found.Version) -Level Warn }
     else { Write-Log -Message 'winget nicht gefunden - richte es ein' -Level Warn }
-    $done = $false
-    try { $done = Install-WingetViaModule } catch { Write-Log -Message ('winget Weg 1: {0}' -f $_.Exception.Message) -Level Warn }
-    if (-not $done) {
-      try { $done = Install-WingetViaAppx } catch { Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn }
-    }
+
+    # Weg 1 (Modul). Exit 0 heisst nicht, dass winget nutzbar ist -> immer nachpruefen.
+    try { [void](Install-WingetViaModule) } catch { Write-Log -Message ('winget Weg 1: {0}' -f $_.Exception.Message) -Level Warn }
     Add-WindowsAppsToPath
     $after = Find-WorkingWinget
+    $good = $false
+    if ($after) { $good = [bool](Test-WingetSupportsDownload -Version $after.Version) }
+    if (-not $good) {
+      Write-Log -Message 'winget nach Weg 1 nicht nutzbar bzw. weiter zu alt - versuche Weg 2 (Appx)' -Level Warn
+      try { [void](Install-WingetViaAppx) } catch { Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn }
+      Add-WindowsAppsToPath
+      $after2 = Find-WorkingWinget
+      if ($after2) { $after = $after2 }
+    }
     if ($after -and (-not $found -or $after.Version -ge $found.Version)) { $found = $after }
     if ($found) {
       $result.Path = $found.Path; $result.Version = $found.Version
       if (-not (Test-WingetSupportsDownload -Version $found.Version)) {
         $result.Item = New-PrereqItem -Name $name -Status 'Manuell nötig' -Progress 100 -Message ('Warnung: winget {0} ohne "winget download" – Installation per "winget install"' -f $found.Version)
-        Write-Log -Message ('Prereq winget: {0}' -f $result.Item.Message) -Level Warn
       }
     } else {
       $result.Item = New-PrereqItem -Name $name -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: winget nicht herstellbar – nur Choco/Direkt'
@@ -447,21 +494,24 @@ function Initialize-Winget {
     }
   }
 
-  # winget laeuft: PATH ergaenzen, Quellen aktualisieren (nicht im DryRun)
+  # winget laeuft (auch ein altes, das weiter genutzt wird): PATH ergaenzen, Quellen aktualisieren (nicht im DryRun)
   if ($result.Path -like ((Get-WindowsAppsDir) + '*')) { Add-WindowsAppsToPath }
-  if ($null -eq $result.Item) {
-    $msg = 'winget {0}' -f $result.Version
-    if ($DryRun) {
-      $msg += ' gefunden'
-    } else {
-      $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity' -TimeoutSec 120
-      Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
-      if ($r.TimedOut) { $msg += ' (Quellen-Update: Zeitüberschreitung)' }
-      elseif ($r.ExitCode -ne 0) { $msg += (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
-    }
-    $result.Item = New-PrereqItem -Name $name -Status 'Erfolgreich' -Progress 100 -Message $msg
-    Write-Log -Message ('Prereq winget: {0} ({1})' -f $msg, $result.Path)
+  $suffix = ''
+  if ($DryRun) {
+    $suffix = ' gefunden'
+  } else {
+    $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity --accept-source-agreements' -TimeoutSec 120
+    Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+    if ($r.TimedOut) { $suffix = ' (Quellen-Update: Zeitüberschreitung)' }
+    elseif ($r.ExitCode -ne 0) { $suffix = (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
   }
+  if ($null -eq $result.Item) {
+    $msg = ('winget {0}' -f $result.Version) + $suffix
+    $result.Item = New-PrereqItem -Name $name -Status 'Erfolgreich' -Progress 100 -Message $msg
+  } else {
+    $result.Item.Message += $suffix
+  }
+  Write-Log -Message ('Prereq winget: {0} ({1})' -f $result.Item.Message, $result.Path) -Level $(if ($result.Item.Status -eq 'Erfolgreich') { 'Info' } else { 'Warn' })
   return $result
 }
 

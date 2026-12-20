@@ -315,7 +315,7 @@ Describe 'Initialize-Winget mit vorhandenem winget (braucht Methods.ps1)' {
         Mock Get-WingetVersion { [version]'1.30.320' }
         Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
         $r = Initialize-Winget
-        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--disable-interactivity*' -and $TimeoutSec -eq 120 } -Scope It
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--disable-interactivity*' -and $Arguments -like '*--accept-source-agreements*' -and $TimeoutSec -eq 120 } -Scope It
         $r.Path | Should Be 'C:\fake\winget.exe'
     }
     It 'altes winget (< 1.8): DryRun meldet "würde aktualisieren", behaelt den Pfad' -Skip:(-not $script:HasMethods) {
@@ -326,6 +326,116 @@ Describe 'Initialize-Winget mit vorhandenem winget (braucht Methods.ps1)' {
         $r.Path | Should Be 'C:\fake\winget.exe'
         $r.Item.Status | Should Be 'Geplant (DryRun)'
         $r.Item.Message | Should Match 'würde'
+    }
+}
+
+Describe 'Initialize-Winget: Fix-Runde 1' {
+    It 'Weg 1 mit Exit 0, aber kein winget gefunden: Weg 2 (Appx) laeuft' {
+        Mock Find-WorkingWinget { $null }
+        Mock Install-WingetViaModule { $true }
+        Mock Install-WingetViaAppx { $true }
+        Mock Add-WindowsAppsToPath { }
+        Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+        $r = Initialize-Winget
+        Assert-MockCalled Install-WingetViaModule -Exactly 1 -Scope It
+        Assert-MockCalled Install-WingetViaAppx -Exactly 1 -Scope It
+        $r.Path | Should BeNullOrEmpty
+        $r.Item.Status | Should Be 'Manuell nötig'
+        $r.Item.Message | Should Match 'Choco/Direkt'
+    }
+    It 'Weg 1 liefert ein nutzbares winget: Weg 2 laeuft nicht' -Skip:(-not $script:HasMethods) {
+        # erster Aufruf (vor der Einrichtung): nichts; danach: gefunden
+        $global:PrereqFindCalls = 0
+        Mock Find-WorkingWinget { $global:PrereqFindCalls++; if ($global:PrereqFindCalls -le 1) { $null } else { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.30.320' } } }
+        Mock Install-WingetViaModule { $true }
+        Mock Install-WingetViaAppx { $true }
+        Mock Add-WindowsAppsToPath { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $r = Initialize-Winget
+        Assert-MockCalled Install-WingetViaAppx -Exactly 0 -Scope It
+        $r.Path | Should Be 'C:\fake\winget.exe'
+        Remove-Variable PrereqFindCalls -Scope Global
+    }
+    It 'wirft nie: unerwarteter Fehler wird zur Warnung' {
+        Mock Find-WorkingWinget { throw 'boom' }
+        $r = Initialize-Winget
+        $r.Path | Should BeNullOrEmpty
+        $r.Item.Status | Should Be 'Manuell nötig'
+        $r.Item.Message | Should Match 'boom'
+    }
+    It 'altes winget bleibt nutzbar und bekommt trotzdem das Quellen-Update' -Skip:(-not $script:HasMethods) {
+        Mock Find-WorkingWinget { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.7.0' } }
+        Mock Install-WingetViaModule { $false }
+        Mock Install-WingetViaAppx { $false }
+        Mock Add-WindowsAppsToPath { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $r = Initialize-Winget
+        $r.Path | Should Be 'C:\fake\winget.exe'
+        $r.Item.Status | Should Be 'Manuell nötig'
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--accept-source-agreements*' } -Scope It
+    }
+}
+
+Describe 'Find-WorkingWinget' {
+    It 'wirft nie, auch wenn alle Quellen Ausnahmen werfen' {
+        Mock Get-Command { throw 'boom' }; Mock Test-Path { throw 'boom' }; Mock Get-AppxPackage { throw 'boom' }
+        { Find-WorkingWinget } | Should Not Throw
+        Find-WorkingWinget | Should BeNullOrEmpty
+    }
+    It 'findet nur bereitgestelltes winget ueber Get-AppxPackage -AllUsers' -Skip:(-not $script:HasMethods) {
+        Mock Get-Command { $null }
+        Mock Test-Path { $true }
+        Mock Get-AppxPackage { [pscustomobject]@{ InstallLocation = 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.30'; Version = [version]'1.30' } } -ParameterFilter { $AllUsers }
+        Mock Get-AppxPackage { $null }
+        Mock Get-WingetVersion { if ($WingetPath -like '*Microsoft.DesktopAppInstaller_1.30*') { [version]'1.30.320' } else { $null } }
+        $r = Find-WorkingWinget
+        $r.Path | Should Be 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.30\winget.exe'
+        Assert-MockCalled Get-AppxPackage -ParameterFilter { $AllUsers } -Scope It
+    }
+    It 'ueberspringt einen Kandidaten, dessen Pruefung wirft' -Skip:(-not $script:HasMethods) {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\kaputt\winget.exe' } }
+        Mock Test-Path { $true }
+        Mock Get-AppxPackage { $null }
+        Mock Get-WingetVersion { if ($WingetPath -like 'C:\kaputt*') { throw 'boom' } else { [version]'1.30.320' } }
+        $r = Find-WorkingWinget
+        $r.Version | Should Be ([version]'1.30.320')
+        $r.Path | Should Not Be 'C:\kaputt\winget.exe'
+    }
+}
+
+Describe 'Zeit/TLS-Robustheit (falsche Uhr auf frischem PC)' {
+    It 'TLS-Vertrauensfehler gilt als erreichbar: Internet-Item nicht kritisch' {
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 0; Date = $null; Error = 'TLS-Zertifikat nicht vertrauenswürdig'; TlsError = $true } }
+        $i = Test-InternetConnection -TimeoutSec 3
+        $i.Critical | Should Be $false
+        $i.Status | Should Be 'Erfolgreich'
+        $i.Message | Should Match 'TLS'
+    }
+    It 'Get-RemoteUtcTime: HTTP-Fallback ohne Weiterleitung, wenn HTTPS scheitert' {
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 0; Date = $null; Error = 'TLS'; TlsError = $true } } -ParameterFilter { $Url -like 'https://*' }
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 301; Date = 'Sun, 20 Dec 2026 10:00:00 GMT'; Error = ''; TlsError = $false } } -ParameterFilter { $Url -like 'http://*' }
+        $t = Get-RemoteUtcTime -TimeoutSec 3
+        $t | Should Be ([DateTime]::new(2026, 12, 20, 10, 0, 0, [DateTimeKind]::Utc))
+        Assert-MockCalled Invoke-HttpProbe -ParameterFilter { $Url -like 'http://*' -and $NoRedirect } -Scope It
+    }
+    It 'Get-RemoteUtcTime: kein HTTP-Aufruf, wenn HTTPS klappt' {
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 200; Date = 'Sun, 20 Dec 2026 10:00:00 GMT'; Error = ''; TlsError = $false } } -ParameterFilter { $Url -like 'https://*' }
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 301; Date = 'Sun, 20 Dec 2026 10:00:00 GMT'; Error = ''; TlsError = $false } } -ParameterFilter { $Url -like 'http://*' }
+        [void](Get-RemoteUtcTime -TimeoutSec 3)
+        Assert-MockCalled Invoke-HttpProbe -Exactly 1 -Scope It
+    }
+    It 'Get-RemoteUtcTime: $null, wenn beides scheitert' {
+        Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'x'; TlsError = $false } } -ParameterFilter { $Url -like 'https://*' }
+        Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'x'; TlsError = $false } } -ParameterFilter { $Url -like 'http://*' }
+        Get-RemoteUtcTime -TimeoutSec 3 | Should BeNullOrEmpty
+    }
+    It 'Sync-SystemTime erkennt falsche Uhr trotz TLS-Fehler ueber den HTTP-Fallback (DryRun)' {
+        $future = [DateTime]::UtcNow.AddDays(30).ToString('r', [Globalization.CultureInfo]::InvariantCulture)
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 0; Date = $null; Error = 'TLS'; TlsError = $true } } -ParameterFilter { $Url -like 'https://*' }
+        Mock Invoke-HttpProbe { @{ Ok = $true; StatusCode = 301; Date = $future; Error = ''; TlsError = $false } } -ParameterFilter { $Url -like 'http://*' }
+        $i = Sync-SystemTime -DryRun
+        $i.Status | Should Be 'Geplant (DryRun)'
+        $i.Message | Should Match 'würde'
     }
 }
 
