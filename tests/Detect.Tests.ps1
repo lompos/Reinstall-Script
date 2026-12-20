@@ -1,0 +1,121 @@
+﻿# Detect.Tests.ps1 - Pester 3.4
+. "$PSScriptRoot\..\lib\Detect.ps1"
+
+function New-TestInventory {
+    [pscustomobject]@{
+        WingetIds = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+        ArpNames  = @('7-Zip 26.05 (x64)', 'Discord')
+        AppxNames = @('Microsoft.PowerToys')
+        ChocoIds  = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+    }
+}
+
+Describe 'Test-ProgramInstalled' {
+    $inv = New-TestInventory
+    [void]$inv.WingetIds.Add('Valve.Steam'); [void]$inv.ChocoIds.Add('vlc')
+
+    It 'findet per winget-ID (Gross/klein egal)' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='valve.steam';Name='Steam'}) -Inventory $inv | Should Be 'winget'
+    }
+    It 'findet per Registry-Name' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='Discord.Discord';Name='Discord'}) -Inventory $inv | Should Be 'registry'
+    }
+    It 'findet per Registry-Praefix (7-Zip)' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='7zip.7zip';Name='7-Zip'}) -Inventory $inv | Should Be 'registry'
+    }
+    It 'findet per Appx-Name' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='Microsoft.PowerToys';Name='Microsoft.PowerToys'}) -Inventory $inv | Should Be 'appx'
+    }
+    It 'findet per choco' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{ChocoId='vlc';Name='VLC'}) -Inventory $inv | Should Be 'choco'
+    }
+    It 'ignoriert zu kurze Namen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='7-'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'meldet nicht installiert' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='Foo.Bar';Name='Foo'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'behandelt Wildcard-Zeichen im Namen als Text' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Disc*'}) -Inventory $inv | Should BeNullOrEmpty
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='[Dd]iscord'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'verträgt ein leeres Inventar' {
+        $empty = [pscustomobject]@{ WingetIds=(New-Object 'Collections.Generic.HashSet[string]'); ArpNames=@(); AppxNames=@(); ChocoIds=(New-Object 'Collections.Generic.HashSet[string]') }
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='A.B';Name='Discord'}) -Inventory $empty | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Get-InstalledInventory' {
+    It 'liefert ohne winget/choco leere Mengen statt Fehler' {
+        $inv = Get-InstalledInventory -WingetPath $null -ChocoPath $null
+        $inv.WingetIds.Count | Should Be 0
+        $inv.ChocoIds.Count | Should Be 0
+        $inv.ArpNames.Count | Should BeGreaterThan 0
+    }
+    It 'liefert leere Mengen bei nicht existierenden Pfaden' {
+        $inv = Get-InstalledInventory -WingetPath 'C:\gibt\es\nicht\winget.exe' -ChocoPath 'C:\gibt\es\nicht\choco.exe'
+        $inv.WingetIds.Count | Should Be 0
+        $inv.ChocoIds.Count | Should Be 0
+    }
+    It 'WingetIds ist case-insensitive' {
+        $inv = Get-InstalledInventory -WingetPath $null -ChocoPath $null
+        [void]$inv.WingetIds.Add('Abc.Def')
+        $inv.WingetIds.Contains('abc.def') | Should Be $true
+    }
+}
+
+Describe 'Test-InstallerBusy' {
+    function Start-DetachedPing([string]$ExeName) {
+        # Per WMI gestartet: Elternprozess ist NICHT dieser Test-Prozess
+        $dir = Join-Path $env:TEMP ('dt_' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $exe = Join-Path $dir $ExeName
+        Copy-Item "$env:WINDIR\System32\PING.EXE" $exe
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$exe`" -n 40 127.0.0.1" }
+        Start-Sleep -Milliseconds 600
+        [pscustomobject]@{ Dir = $dir; ProcessId = [int]$r.ProcessId }
+    }
+    function Stop-DetachedPing($h) {
+        try { Stop-Process -Id $h.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        Start-Sleep -Milliseconds 300
+        Remove-Item $h.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'liefert einen String oder $null und wirft nicht' {
+        $r = Test-InstallerBusy
+        ($null -eq $r -or $r -is [string]) | Should Be $true
+    }
+    It 'meldet Windows Installer belegt, wenn der Mutex existiert' {
+        $m = New-Object Threading.Mutex($false, 'Global\_MSIExecute')
+        try {
+            Test-InstallerBusy | Should Be 'Windows Installer belegt'
+        } finally { $m.Dispose() }
+    }
+    It 'findet laufenden Prozess *setup* (case-insensitive)' {
+        $h = Start-DetachedPing 'MySETUPtest.exe'
+        try {
+            @(Get-InstallerProcessName) -contains 'MySETUPtest' | Should Be $true
+        } finally { Stop-DetachedPing $h }
+    }
+    It 'findet laufenden Prozess *install*' {
+        $h = Start-DetachedPing 'Foo_InStAlLer.exe'
+        try {
+            @(Get-InstallerProcessName) -contains 'Foo_InStAlLer' | Should Be $true
+        } finally { Stop-DetachedPing $h }
+    }
+    It 'ignoriert Kindprozesse der eigenen Sitzung' {
+        $dir = Join-Path $env:TEMP ('dt_' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $exe = Join-Path $dir 'ChildInstallTest.exe'
+        Copy-Item "$env:WINDIR\System32\PING.EXE" $exe
+        $p = Start-Process -FilePath $exe -ArgumentList '-n 40 127.0.0.1' -PassThru -WindowStyle Hidden
+        try {
+            Start-Sleep -Milliseconds 600
+            @(Get-InstallerProcessName) -contains 'ChildInstallTest' | Should Be $false
+        } finally {
+            try { $p.Kill() } catch {}
+            Start-Sleep -Milliseconds 300
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

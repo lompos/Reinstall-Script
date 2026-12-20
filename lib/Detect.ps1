@@ -1,0 +1,167 @@
+﻿# Detect.ps1 - Inventar, "schon installiert?", "Installer läuft gerade?"
+# Wird per Dot-Sourcing geladen. Windows PowerShell 5.1. Eigenständig (keine Abhängigkeit zu Common.ps1).
+
+function Get-InstalledInventory {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$WingetPath,
+        [AllowNull()][AllowEmptyString()][string]$ChocoPath
+    )
+
+    $wingetIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $chocoIds  = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $arp       = New-Object 'Collections.Generic.List[string]'
+    $appx      = New-Object 'Collections.Generic.List[string]'
+
+    # --- winget export -> PackageIdentifier ---
+    if (-not [string]::IsNullOrWhiteSpace($WingetPath) -and (Test-Path -LiteralPath $WingetPath -PathType Leaf)) {
+        $tmp = Join-Path $env:TEMP ('winget_export_' + [guid]::NewGuid().ToString('N') + '.json')
+        try {
+            & $WingetPath export -o $tmp --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
+            if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+                $json = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($src in @($json.Sources)) {
+                    foreach ($pkg in @($src.Packages)) {
+                        if ($pkg -and $pkg.PackageIdentifier) { [void]$wingetIds.Add([string]$pkg.PackageIdentifier) }
+                    }
+                }
+            }
+        } catch {
+            # winget kaputt/nicht nutzbar -> leere Menge
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # --- Registry (ARP) ---
+    $arpKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($key in $arpKeys) {
+        try {
+            foreach ($item in @(Get-ItemProperty -Path $key -ErrorAction SilentlyContinue)) {
+                if ($null -eq $item) { continue }
+                $dn = $item.DisplayName
+                if ([string]::IsNullOrWhiteSpace($dn)) { continue }
+                if ($item.SystemComponent -eq 1) { continue }
+                $arp.Add(([string]$dn).Trim())
+            }
+        } catch { }
+    }
+
+    # --- Appx ---
+    try {
+        foreach ($p in @(Get-AppxPackage -ErrorAction SilentlyContinue)) {
+            if ($p -and $p.Name) { $appx.Add([string]$p.Name) }
+        }
+    } catch { }
+
+    # --- Chocolatey ---
+    if (-not [string]::IsNullOrWhiteSpace($ChocoPath) -and (Test-Path -LiteralPath $ChocoPath -PathType Leaf)) {
+        try {
+            $listArgs = @('list', '--limit-output')
+            # Choco 1.x listet ohne -l die Online-Quelle; ab 2.0 ist lokal Standard.
+            $ver = (& $ChocoPath --version 2>$null | Select-Object -First 1)
+            if ($ver -match '^\s*(\d+)\.' -and [int]$Matches[1] -lt 2) { $listArgs += '-l' }
+            foreach ($line in @(& $ChocoPath @listArgs 2>$null)) {
+                $s = [string]$line
+                if ($s -match '^([^|\s]+)\|') { [void]$chocoIds.Add($Matches[1]) }
+            }
+        } catch { }
+    }
+
+    [pscustomobject]@{
+        WingetIds = $wingetIds
+        ArpNames  = [string[]]@($arp | Sort-Object -Unique)
+        AppxNames = [string[]]@($appx | Sort-Object -Unique)
+        ChocoIds  = $chocoIds
+    }
+}
+
+function Test-ProgramInstalled {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Program,
+        [Parameter(Mandatory)]$Inventory
+    )
+
+    $wid = [string]$Program.WingetId
+    if ($wid -and $Inventory.WingetIds -and $Inventory.WingetIds.Contains($wid)) { return 'winget' }
+
+    $cid = [string]$Program.ChocoId
+    if ($cid -and $Inventory.ChocoIds -and $Inventory.ChocoIds.Contains($cid)) { return 'choco' }
+
+    $name = ([string]$Program.Name).Trim()
+    if ($name.Length -ge 4) {
+        $pattern = [Management.Automation.WildcardPattern]::Escape($name) + '*'
+        foreach ($n in @($Inventory.ArpNames)) {
+            if ($n -and ($n -like $pattern)) { return 'registry' }
+        }
+        foreach ($n in @($Inventory.AppxNames)) {
+            if ($n -and ($n -like $pattern)) { return 'appx' }
+        }
+    }
+    return $null
+}
+
+function Get-InstallerProcessName {
+    # Namen laufender Installer-Prozesse (winget, choco, *setup*, *install*) ohne eigenen Prozess und dessen Kinder.
+    [CmdletBinding()]
+    param()
+
+    $exclude = New-Object 'Collections.Generic.HashSet[int]'
+    [void]$exclude.Add([int]$PID)
+    try {
+        $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+        $children = @{}
+        foreach ($p in $all) {
+            $pp = [int]$p.ParentProcessId
+            if (-not $children.ContainsKey($pp)) { $children[$pp] = New-Object 'Collections.Generic.List[int]' }
+            $children[$pp].Add([int]$p.ProcessId)
+        }
+        $queue = New-Object 'Collections.Generic.Queue[int]'
+        $queue.Enqueue([int]$PID)
+        while ($queue.Count -gt 0) {
+            $cur = $queue.Dequeue()
+            if ($children.ContainsKey($cur)) {
+                foreach ($c in $children[$cur]) {
+                    if ($exclude.Add($c)) { $queue.Enqueue($c) }
+                }
+            }
+        }
+    } catch { }
+
+    $names = New-Object 'Collections.Generic.List[string]'
+    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+        if ($exclude.Contains([int]$proc.Id)) { continue }
+        $n = [string]$proc.ProcessName
+        if ($n -ieq 'winget' -or $n -ieq 'choco' -or $n -like '*setup*' -or $n -like '*install*') {
+            if (-not $names.Contains($n)) { $names.Add($n) }
+        }
+    }
+    $names.ToArray()
+}
+
+function Test-InstallerBusy {
+    [CmdletBinding()]
+    param()
+
+    $mutex = $null
+    try {
+        if ([Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [Security.AccessControl.MutexRights]::Synchronize, [ref]$mutex)) {
+            return 'Windows Installer belegt'
+        }
+    } catch [UnauthorizedAccessException] {
+        # Mutex existiert, ist aber nicht zugreifbar -> belegt
+        return 'Windows Installer belegt'
+    } catch {
+    } finally {
+        if ($mutex) { $mutex.Dispose() }
+    }
+
+    $names = @(Get-InstallerProcessName)
+    if ($names.Count -gt 0) { return [string]$names[0] }
+    return $null
+}
