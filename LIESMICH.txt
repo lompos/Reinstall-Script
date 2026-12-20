@@ -1,0 +1,23 @@
+﻿Reinstall-Script – Programme auf einem frischen Windows automatisch installieren
+================================================================================
+
+1. Im Browser bei GitHub anmelden und die Release-ZIP herunterladen
+   (Reinstall-Script-<Version>.zip unter "Releases" > "Assets").
+
+2. ZIP entpacken: Rechtsklick auf die Datei > "Alle extrahieren".
+   Nicht direkt aus der ZIP heraus starten.
+
+3. Optional: programme.txt anpassen (eine Programm-ID pro Zeile; Kommentare
+   beginnen mit #). Standardmäßig wird die mitgelieferte Liste installiert.
+
+4. Start.bat doppelklicken.
+   - Meldet Windows "Der Computer wurde durch Windows geschützt": auf
+     "Weitere Informationen" klicken, dann "Trotzdem ausführen".
+   - Die Administrator-Abfrage mit "Ja" bestätigen.
+
+5. Am Ende die Zusammenfassung lesen und den Rechner bei Bedarf neu starten.
+   Programme, die nicht installiert werden konnten, stehen in
+   Programme_fehlgeschlagen.txt. Nur diese erneut versuchen mit:
+       Start.bat -ListFile Programme_fehlgeschlagen.txt
+
+Protokolle liegen im Ordner "logs".
