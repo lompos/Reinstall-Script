@@ -427,11 +427,12 @@ Der zweite Test: Hilfsfunktion `Add-TestInstallJob -State -Key -Seconds` (nur im
 9. Laufzeiten-Batch (`Get-RuntimePrograms`, Prereq-Zeile "Laufzeiten" zeigt `x/y`), danach Haupt-Batch mit den restlichen Keys über `Invoke-Run`
 10. `finally`: `Stop-Engine`, `Restore-Screen`, Zusammenfassung (Erfolgreich / Bereits installiert / Fehlgeschlagen mit Grund / Manuell nötig mit Link / Neustart nötig ja/nein), `Export-FailedList` nach `Programme_fehlgeschlagen.txt` (nur wenn Fehler und nicht DryRun; sonst alte Datei löschen), Logpfad anzeigen, "Taste drücken zum Beenden", Mutex freigeben
 
-`Start.bat`:
+`Start.bat` (zusätzlich: fehlt `Install.ps1` oder `lib\` neben der Batch-Datei – typisch, wenn sie direkt aus der ZIP heraus gestartet wurde –, dann Meldung "Bitte die ZIP-Datei zuerst komplett entpacken (Rechtsklick > Alle extrahieren) und dann Start.bat im entpackten Ordner starten." + `pause` + Ende):
 ```bat
 @echo off
 setlocal
 cd /d "%~dp0"
+rem (Prüfung auf Install.ps1 und lib\ hier)
 net session >nul 2>&1
 if %errorlevel% neq 0 (
   powershell.exe -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
@@ -446,3 +447,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1" %*
 - [ ] **Step 4: Ctrl+C und kleines Fenster** – DryRun im verkleinerten conhost-Fenster starten, Ctrl+C drücken → sauberes Ende, Cursor sichtbar, Temp-Ordner weg
 - [ ] **Step 5: `Start.bat`** – Doppelklick-Weg prüfen (UAC-Abfrage erscheint, Fenster bleibt am Ende offen) – vom Nutzer, da UAC-Bestätigung nötig
 - [ ] **Step 6: Echte Installation (nur mit Zustimmung des Nutzers)** – ein kleines, noch nicht installiertes Programm über die volle Kette installieren; sonst als offen im Abschlussbericht nennen
+
+---
+
+### Task 8: Release-Paket (Download → entpacken → Start.bat)
+
+Nachtrag des Nutzers: Repo bleibt privat; ein GitHub-Release soll so funktionieren, dass auf einem völlig neuen PC nur die Release-ZIP heruntergeladen (im Browser bei GitHub angemeldet), entpackt und `Start.bat` gestartet wird.
+
+**Files:** Create `tools\Build-Release.ps1`, `.github\workflows\release.yml`, `LIESMICH.txt`, `tests\Build-Release.Tests.ps1`
+
+**Interfaces – Produces:**
+- `tools\Build-Release.ps1 -Version [string] -OutDir [string] -> [string]` (Pfad der ZIP). Baut `Reinstall-Script-<Version>.zip` mit genau einem Ordner `Reinstall-Script\` darin, Inhalt: `Start.bat`, `Install.ps1`, `programme.txt`, `LIESMICH.txt`, `lib\*.ps1`. Nicht enthalten: `tests\`, `docs\`, `tools\`, `.github\`, `.git*`, `logs\`. `programme.txt` ist die Liste des Nutzers aus dem Repo-Stamm und kommt **byte-genau unverändert** in die ZIP – sie ist die Standardliste des Release (keine Beispielliste, kein Umschreiben, kein Encoding-Wechsel). Schreibt die Versionsnummer in `Reinstall-Script\VERSION.txt`. Bricht mit klarer Meldung ab, wenn eine Pflichtdatei fehlt. `Start.bat` und `LIESMICH.txt` mit CRLF-Zeilenenden (cmd.exe braucht CRLF).
+- `LIESMICH.txt` (Deutsch, kurz): 1. Im Browser bei GitHub anmelden, Release-ZIP herunterladen. 2. Rechtsklick > Alle extrahieren. 3. Optional `programme.txt` anpassen. 4. `Start.bat` doppelklicken; bei "Der Computer wurde durch Windows geschützt" auf "Weitere Informationen" > "Trotzdem ausführen"; Adminabfrage mit Ja bestätigen. 5. Am Ende Zusammenfassung lesen, ggf. neu starten; `Programme_fehlgeschlagen.txt` kann mit `Start.bat -ListFile Programme_fehlgeschlagen.txt` erneut versucht werden.
+- `.github\workflows\release.yml`: Auslöser `push` von Tags `v*` und `workflow_dispatch` (Eingabe `version`). Job auf `windows-latest` mit `shell: powershell` (Windows PowerShell 5.1): Pester **3.4.0** explizit laden (`Import-Module Pester -RequiredVersion 3.4.0`), alle Tests ausführen (`Invoke-Pester -Script .\tests -EnableExit`), dann `tools\Build-Release.ps1`, dann Release mit der ZIP als Asset anlegen (`gh release create <tag> <zip> --title <tag> --notes-file LIESMICH.txt`, `GH_TOKEN: ${{ github.token }}`, `permissions: contents: write`). Bei `workflow_dispatch` wird das Tag `v<version>` vom Workflow angelegt.
+
+- [ ] **Step 1: Test schreiben** – `tests\Build-Release.Tests.ps1`: baut in `$TestDrive` eine ZIP aus dem Projektordner; Assertions: ZIP existiert; Einträge beginnen alle mit `Reinstall-Script/`; enthält `Reinstall-Script/Start.bat`, `Reinstall-Script/Install.ps1`, `Reinstall-Script/programme.txt`, `Reinstall-Script/LIESMICH.txt`, `Reinstall-Script/VERSION.txt`, `Reinstall-Script/lib/Engine.ps1`; enthält keinen Eintrag mit `tests/`, `docs/`, `.github/`, `tools/`; `Start.bat` in der ZIP enthält `\r\n`; SHA256 von `Reinstall-Script/programme.txt` in der ZIP = SHA256 von `programme.txt` im Repo.
+- [ ] **Step 2: Test laufen lassen** → FAIL
+- [ ] **Step 3: Dateien anlegen**
+- [ ] **Step 4: Test laufen lassen** → PASS
+- [ ] **Step 5: Entpack-Probe** – ZIP lokal nach `<Scratchpad>\release-probe` entpacken, dort `Install.ps1 -DryRun` starten → läuft wie im Projektordner (Pfade relativ zum Script)
+- [ ] **Step 6: Release** – nach Merge in `main`: Tag `v1.0.0` pushen, Workflow-Lauf beobachten, Release-Asset prüfen (`gh release view v1.0.0`)
