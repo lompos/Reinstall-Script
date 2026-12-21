@@ -500,7 +500,9 @@ function Initialize-WingetCore {
   if ($DryRun) {
     $suffix = ' gefunden'
   } else {
-    $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity --accept-source-agreements' -TimeoutSec 120
+    # 'source update' kennt --accept-source-agreements nicht (winget 1.30: Exit -1978335230); die Quellvereinbarungen
+    # werden bei list/download/install akzeptiert.
+    $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity' -TimeoutSec 120
     Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
     if ($r.TimedOut) { $suffix = ' (Quellen-Update: Zeitüberschreitung)' }
     elseif ($r.ExitCode -ne 0) { $suffix = (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
