@@ -1,0 +1,793 @@
+﻿<#
+.SYNOPSIS
+    Installiert auf einem frischen Windows 10/11 alle Programme aus programme.txt.
+.DESCRIPTION
+    Einstieg des Reinstall-Scripts (Start per Doppelklick auf Start.bat): Parameter, Adminrechte, Einzelinstanz,
+    Phase 0 (Voraussetzungen) mit Live-Anzeige, Inventar ("schon installiert?"), Laufzeiten, alle Programme
+    (parallele Downloads, serielle Installation, Wiederholungen), Zusammenfassung, Log und
+    Programme_fehlgeschlagen.txt. Die Logik liegt in lib\*.ps1.
+    Exit-Codes: 0 = alles erledigt (im DryRun: alles geplant), 1 = Abbruch (Voraussetzung, Liste, Strg+C, laeuft
+    schon, keine Adminrechte), 2 = fertig, aber Programme fehlgeschlagen bzw. manuell noetig.
+    Wird die Datei per Dot-Sourcing geladen (Tests), laeuft nichts - es werden nur die Funktionen definiert.
+.PARAMETER ListFile
+    Programmliste (Standard: programme.txt). Ein relativer Pfad gilt relativ zum Script-Ordner.
+.PARAMETER MaxParallel
+    Gleichzeitige Downloads (1..10, Standard 5). Installationen laufen immer nacheinander.
+.PARAMETER Retries
+    Automatische Wiederholungen fehlgeschlagener Programme (0..5, Standard 2).
+.PARAMETER DryRun
+    Nur pruefen und anzeigen, was passieren wuerde: keine Installation, keine Downloads, keine Zeit-Synchronisation,
+    keine Einrichtung von winget/Chocolatey. Laeuft auch ohne Adminrechte. Das Log wird geschrieben.
+.PARAMETER SkipPrereq
+    Phase 0 (Pruefungen und Einrichtung) ueberspringen; winget/Chocolatey werden nur gesucht, nichts wird
+    eingerichtet. Laufzeiten aus der Liste werden trotzdem zuerst installiert.
+#>
+[CmdletBinding()]
+param(
+  [string]$ListFile = 'programme.txt',
+  [int]$MaxParallel = 5,
+  [int]$Retries = 2,
+  [switch]$DryRun,
+  [switch]$SkipPrereq
+)
+
+$Script:InstallMutexName = 'Global\ReinstallScript_Install'
+$Script:InstallLibNames = @('Common.ps1', 'ProgramList.ps1', 'Ui.ps1', 'Detect.ps1', 'Methods.ps1', 'Prereq.ps1', 'Engine.ps1')
+$Script:InstallCtx = $null   # Anzeige-Kontext (PrereqRows, Plain, DryRun, Phase, StartTime, Laufzeiten-Zeile)
+
+# ================================================================ Reine Hilfsfunktionen (getestet)
+
+function Resolve-ListFilePath {
+  # Relativer Pfad -> gegen den Script-Ordner (nie gegen das Arbeitsverzeichnis); leer -> programme.txt
+  param([AllowNull()][AllowEmptyString()][string]$ListFile, [Parameter(Mandatory)][string]$ScriptDir)
+  if ([string]::IsNullOrWhiteSpace($ListFile)) { $ListFile = 'programme.txt' }
+  $ListFile = $ListFile.Trim().Trim('"')
+  if (-not [IO.Path]::IsPathRooted($ListFile)) { $ListFile = Join-Path $ScriptDir $ListFile }
+  return [IO.Path]::GetFullPath($ListFile)
+}
+
+function Limit-IntRange {
+  param([int]$Value, [int]$Min, [int]$Max)
+  if ($Value -lt $Min) { return $Min }
+  if ($Value -gt $Max) { return $Max }
+  return $Value
+}
+
+function Test-ElevationNeeded {
+  # Neu als Administrator starten nur ohne Adminrechte und ohne -DryRun (DryRun aendert nichts, braucht also keine)
+  param([bool]$IsAdmin, [bool]$DryRun)
+  return (-not $IsAdmin -and -not $DryRun)
+}
+
+function ConvertTo-ArgumentToken {
+  <# Ein Argument fuer eine Windows-Befehlszeile (Regeln von CommandLineToArgvW, gelten auch fuer powershell.exe -File):
+     ohne Leerraum/Anfuehrungszeichen unveraendert, sonst in "..." mit \" und verdoppelten Backslashes davor. #>
+  param([Parameter(Position = 0)][AllowNull()][AllowEmptyString()][string]$Value)
+  if ($null -eq $Value) { $Value = '' }
+  if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bs = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq [char]'\') { $bs++; continue }
+    if ($ch -eq [char]'"') {
+      [void]$sb.Append([char]'\', (2 * $bs + 1)); [void]$sb.Append([char]'"'); $bs = 0
+      continue
+    }
+    if ($bs -gt 0) { [void]$sb.Append([char]'\', $bs); $bs = 0 }
+    [void]$sb.Append($ch)
+  }
+  if ($bs -gt 0) { [void]$sb.Append([char]'\', (2 * $bs)) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Get-ElevationArguments {
+  # Befehlszeile fuer den erhoehten Neustart: powershell.exe <das hier>
+  param(
+    [Parameter(Mandatory)][string]$ScriptPath,
+    [Parameter(Mandatory)][string]$ListFile,
+    [int]$MaxParallel = 5,
+    [int]$Retries = 2,
+    [switch]$DryRun,
+    [switch]$SkipPrereq
+  )
+  $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-ArgumentToken $ScriptPath),
+    '-ListFile', (ConvertTo-ArgumentToken $ListFile), '-MaxParallel', [string]$MaxParallel, '-Retries', [string]$Retries)
+  if ($DryRun) { $parts += '-DryRun' }
+  if ($SkipPrereq) { $parts += '-SkipPrereq' }
+  return ($parts -join ' ')
+}
+
+function Test-ChocoNeeded {
+  # Chocolatey in Phase 0 einrichten nur, wenn winget fehlt oder ein Programm ausdruecklich choco: hat
+  param([AllowNull()][AllowEmptyString()][string]$WingetPath, [AllowNull()][AllowEmptyCollection()][object[]]$Programs)
+  if ([string]::IsNullOrWhiteSpace($WingetPath)) { return $true }
+  foreach ($p in @($Programs)) {
+    if ($null -ne $p -and -not [string]::IsNullOrWhiteSpace([string]$p.ChocoId)) { return $true }
+  }
+  return $false
+}
+
+function ConvertTo-DryRunSystemItem {
+  # Im DryRun sind fehlende Adminrechte kein Abbruchgrund, nur ein Hinweis fuer den echten Lauf
+  param([Parameter(Mandatory)][hashtable]$Item, [bool]$IsAdmin)
+  if ($IsAdmin -or [string]$Item.Name -ne 'System' -or -not [bool]$Item.Critical -or [string]$Item.Status -ne 'Fehlgeschlagen') { return $Item }
+  $info = (([string]$Item.Message) -split ' – ', 2)[0].Trim()
+  $copy = $Item.Clone()
+  $copy.Status = 'Manuell nötig'
+  $copy.Critical = $false
+  $copy.Message = 'Warnung: Adminrechte fehlen – im echten Lauf nötig'
+  if ($info) { $copy.Message += ' (' + $info + ')' }
+  return $copy
+}
+
+function Get-RunCounts {
+  # Kopfzeile: fertig (Endstatus), gesamt, Fehler (Fehlgeschlagen, Manuell nötig, Wiederholung geplant)
+  param([AllowNull()][AllowEmptyCollection()][object[]]$Items)
+  $done = 0; $failed = 0; $total = 0
+  foreach ($it in @($Items)) {
+    if ($null -eq $it) { continue }
+    $total++
+    $st = [string]$it.Status
+    if ($Script:StatusTerminal -contains $st) { $done++ }
+    if ($st -eq 'Fehlgeschlagen' -or $st -eq 'Manuell nötig' -or $st -eq 'Wiederholung geplant') { $failed++ }
+  }
+  return @{ Done = $done; Total = $total; Failed = $failed }
+}
+
+function Get-RuntimeRowState {
+  # Prereq-Zeile "Laufzeiten": Status + "x/y fertig" aus den Laufzeit-Items
+  param([AllowNull()][AllowEmptyCollection()][object[]]$Items, [bool]$DryRun)
+  $list = @($Items | Where-Object { $null -ne $_ })
+  $n = $list.Count
+  if ($n -eq 0) { return @{ Status = 'Erfolgreich'; Message = 'keine in der Liste' } }
+  $done = 0; $bad = 0; $planned = 0
+  foreach ($it in $list) {
+    $st = [string]$it.Status
+    if ($Script:StatusTerminal -contains $st) { $done++ }
+    if ($st -eq 'Fehlgeschlagen' -or $st -eq 'Manuell nötig') { $bad++ }
+    if ($st -eq 'Geplant (DryRun)') { $planned++ }
+  }
+  if ($done -lt $n) {
+    $status = 'Installiert gerade'
+    if ($DryRun) { $status = 'Prüfe' }
+    return @{ Status = $status; Message = ('{0}/{1} fertig' -f $done, $n) }
+  }
+  if ($bad -gt 0) { return @{ Status = 'Manuell nötig'; Message = ('Warnung: {0}/{1} fertig, {2} nicht installiert' -f $done, $n, $bad) } }
+  if ($planned -gt 0) { return @{ Status = 'Geplant (DryRun)'; Message = ('{0}/{1} fertig ({2} geplant)' -f $done, $n, $planned) } }
+  return @{ Status = 'Erfolgreich'; Message = ('{0}/{1} fertig' -f $done, $n) }
+}
+
+function Set-InstalledFromInventory {
+  # Wartende Programme, die laut Inventar schon da sind -> sofort 'Bereits installiert'. Rueckgabe: Anzahl.
+  param([Parameter(Mandatory)]$State, [AllowNull()][AllowEmptyCollection()][string[]]$Keys, $Inventory)
+  if ($null -eq $Inventory) { return 0 }
+  $n = 0
+  foreach ($k in @($Keys)) {
+    if (-not $k) { continue }
+    $it = $State.Items[$k]
+    if ($null -eq $it -or [string]$it.Status -ne 'Wartend') { continue }
+    $found = $null
+    try { $found = Test-ProgramInstalled -Program $it.Program -Inventory $Inventory } catch { $found = $null }
+    if (-not $found) { continue }
+    $it.Progress = 100; $it.Method = ''
+    $it.Message = 'erkannt über ' + $found
+    $it.Status = 'Bereits installiert'
+    Write-Log -Message ('{0}: bereits installiert (erkannt über {1})' -f $k, $found)
+    $n++
+  }
+  return $n
+}
+
+function Select-FailedPrograms {
+  # Programme fuer Programme_fehlgeschlagen.txt: alles, was nicht Erfolgreich oder Bereits installiert endete
+  param([AllowNull()][AllowEmptyCollection()][object[]]$Items)
+  $ok = @('Erfolgreich', 'Bereits installiert')
+  foreach ($it in @($Items)) {
+    if ($null -eq $it -or $null -eq $it.Program) { continue }
+    if ($ok -notcontains [string]$it.Status) { $it.Program }
+  }
+}
+
+function Update-FailedListFile {
+  <# Schreibt Programme_fehlgeschlagen.txt (absoluter Pfad!), wenn es Fehler gibt, sonst wird eine alte Datei
+     geloescht. Im DryRun bleibt alles, wie es ist. Rueckgabe: Pfad der geschriebenen Datei oder $null. #>
+  param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyCollection()][object[]]$Programs, [bool]$DryRun)
+  if (-not [IO.Path]::IsPathRooted($Path)) { throw ('Update-FailedListFile braucht einen absoluten Pfad: ' + $Path) }
+  if ($DryRun) { return $null }
+  $list = @($Programs | Where-Object { $null -ne $_ })
+  if ($list.Count -gt 0) {
+    Export-FailedList -Programs ([pscustomobject[]]$list) -Path $Path
+    return $Path
+  }
+  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+  return $null
+}
+
+function Get-SummaryLines {
+  <# Zusammenfassung als Zeilen @{ Text; Color }. Nach Abbruch in Phase 0 (-ProgramsStarted:$false) nur die
+     Voraussetzungen und der Grund; sonst Hinweise aus Phase 0 und die Gruppen Erfolgreich, Bereits installiert,
+     (Geplant (DryRun)), Manuell nötig (Grund + Link), Fehlgeschlagen (Grund), Nicht bearbeitet, Neustart ja/nein. #>
+  param(
+    [AllowNull()][AllowEmptyCollection()][object[]]$Items,
+    [AllowNull()][AllowEmptyCollection()][object[]]$PrereqRows,
+    [bool]$RebootNeeded,
+    [bool]$DryRun,
+    [AllowNull()][AllowEmptyString()][string]$FailedListPath,
+    [AllowNull()][AllowEmptyString()][string]$LogPath,
+    [bool]$ProgramsStarted = $true,
+    [AllowNull()][AllowEmptyString()][string]$AbortReason,
+    [bool]$Cancelled
+  )
+  $lines = New-Object System.Collections.ArrayList
+  $add = {
+    param([string]$Text, $Color)
+    if ($null -eq $Color) { $Color = [ConsoleColor]::Gray }
+    [void]$lines.Add(@{ Text = $Text; Color = [ConsoleColor]$Color })
+  }
+  $all = @($Items | Where-Object { $null -ne $_ })
+  $rows = @($PrereqRows | Where-Object { $null -ne $_ })
+  $names = { param($list) (@($list) | ForEach-Object { [string]$_.Name }) -join ', ' }
+
+  & $add '' $null
+  & $add '==================== Zusammenfassung ====================' ([ConsoleColor]::White)
+  if ($DryRun) { & $add 'DryRun: Es wurde nichts installiert und nichts am System verändert.' ([ConsoleColor]::Cyan) }
+  if ($Cancelled) { & $add 'Abgebrochen mit Strg+C.' ([ConsoleColor]::Yellow) }
+  if ($AbortReason) { & $add ('Abbruch: ' + $AbortReason) ([ConsoleColor]::Red) }
+
+  if (-not $ProgramsStarted) {
+    if ($rows.Count -gt 0) {
+      & $add 'Voraussetzungen:' ([ConsoleColor]::White)
+      foreach ($r in $rows) {
+        $t = '  {0}: {1}' -f $r.Name, $r.Status
+        if ($r.Message) { $t += ' – ' + $r.Message }
+        & $add $t (Get-StatusColor -Status ([string]$r.Status))
+      }
+    }
+    if ($AbortReason) { & $add 'Bitte die Ursache beheben und Start.bat danach erneut starten.' ([ConsoleColor]::Yellow) }
+  } else {
+    $hints = @($rows | Where-Object { [string]$_.Status -ne 'Erfolgreich' })
+    if ($hints.Count -gt 0) {
+      & $add 'Hinweise aus den Voraussetzungen:' ([ConsoleColor]::White)
+      foreach ($r in $hints) { & $add ('  {0}: {1}' -f $r.Name, $r.Message) (Get-StatusColor -Status ([string]$r.Status)) }
+    }
+    $ok = @($all | Where-Object { [string]$_.Status -eq 'Erfolgreich' })
+    $already = @($all | Where-Object { [string]$_.Status -eq 'Bereits installiert' })
+    $planned = @($all | Where-Object { [string]$_.Status -eq 'Geplant (DryRun)' })
+    $manual = @($all | Where-Object { [string]$_.Status -eq 'Manuell nötig' })
+    $failed = @($all | Where-Object { [string]$_.Status -eq 'Fehlgeschlagen' })
+    $open = @($all | Where-Object { $Script:StatusTerminal -notcontains [string]$_.Status })
+
+    foreach ($g in @(
+        @{ Title = 'Erfolgreich'; List = $ok; Color = [ConsoleColor]::Green },
+        @{ Title = 'Bereits installiert'; List = $already; Color = [ConsoleColor]::DarkGreen }
+      )) {
+      if ($g.List.Count -gt 0) { & $add ('{0} ({1}): {2}' -f $g.Title, $g.List.Count, (& $names $g.List)) $g.Color }
+      else { & $add ('{0} (0)' -f $g.Title) $null }
+    }
+    if ($DryRun -or $planned.Count -gt 0) {
+      $pl = @($planned | ForEach-Object { if ($_.Method) { '{0} ({1})' -f $_.Name, $_.Method } else { [string]$_.Name } })
+      if ($planned.Count -gt 0) { & $add ('Geplant (DryRun) ({0}): {1}' -f $planned.Count, ($pl -join ', ')) ([ConsoleColor]::DarkCyan) }
+      else { & $add 'Geplant (DryRun) (0)' $null }
+    }
+    if ($manual.Count -gt 0) {
+      & $add ('Manuell nötig ({0}):' -f $manual.Count) ([ConsoleColor]::DarkYellow)
+      foreach ($it in $manual) {
+        $reason = [string]$it.Reason
+        $url = [string]$it.ManualUrl
+        if (-not $url -and [string]$it.Message -and [string]$it.Message -ne $reason) { $url = [string]$it.Message }
+        $parts = @(@($reason, $url) | Where-Object { $_ })
+        $t = '  - ' + [string]$it.Name
+        if ($parts.Count -gt 0) { $t += ': ' + ($parts -join ' – ') }
+        & $add $t ([ConsoleColor]::DarkYellow)
+      }
+    } else { & $add 'Manuell nötig (0)' $null }
+    if ($failed.Count -gt 0) {
+      & $add ('Fehlgeschlagen ({0}):' -f $failed.Count) ([ConsoleColor]::Red)
+      foreach ($it in $failed) {
+        $reason = [string]$it.Reason
+        if (-not $reason) { $reason = [string]$it.Message }
+        $parts = @(@($reason, [string]$it.ManualUrl) | Where-Object { $_ })
+        $t = '  - ' + [string]$it.Name
+        if ($parts.Count -gt 0) { $t += ': ' + ($parts -join ' – ') }
+        & $add $t ([ConsoleColor]::Red)
+      }
+    } else { & $add 'Fehlgeschlagen (0)' $null }
+    if ($open.Count -gt 0) { & $add ('Nicht bearbeitet ({0}): {1}' -f $open.Count, (& $names $open)) ([ConsoleColor]::Yellow) }
+  }
+
+  if ($RebootNeeded) { & $add 'Neustart nötig: ja – bitte den PC neu starten' ([ConsoleColor]::Yellow) }
+  else { & $add 'Neustart nötig: nein' $null }
+  if ($FailedListPath) {
+    & $add ('Nicht installierte Programme stehen in: {0}' -f $FailedListPath) ([ConsoleColor]::Yellow)
+    & $add '  Nur diese erneut versuchen: Start.bat -ListFile Programme_fehlgeschlagen.txt' $null
+  }
+  if ($LogPath) { & $add ('Log: {0}' -f $LogPath) $null }
+  return $lines.ToArray()
+}
+
+function Get-InstallExitCode {
+  # 1 = Abbruch, 2 = mindestens ein Programm nicht erledigt, 0 = alles erledigt (DryRun: geplant zaehlt als erledigt)
+  param([AllowNull()][AllowEmptyCollection()][object[]]$Items, [bool]$Aborted)
+  if ($Aborted) { return 1 }
+  $ok = @('Erfolgreich', 'Bereits installiert', 'Geplant (DryRun)')
+  foreach ($it in @($Items)) { if ($null -ne $it -and $ok -notcontains [string]$it.Status) { return 2 } }
+  return 0
+}
+
+function Enter-SingleInstance {
+  <# Named Mutex belegen. Rueckgabe: Mutex (gehoert diesem Thread) oder $null, wenn eine andere Instanz ihn haelt
+     bzw. er nicht zugreifbar ist (z. B. von einer erhoehten Instanz angelegt). Verlassener Mutex = frei. #>
+  param([Parameter(Mandatory)][string]$Name)
+  $m = $null
+  try { $m = New-Object System.Threading.Mutex($false, $Name) } catch { return $null }
+  $got = $false
+  try { $got = $m.WaitOne(0) } catch {
+    $e = $_.Exception
+    while ($null -ne $e -and -not ($e -is [System.Threading.AbandonedMutexException])) { $e = $e.InnerException }
+    $got = ($null -ne $e)
+  }
+  if ($got) { return $m }
+  try { $m.Dispose() } catch { }
+  return $null
+}
+
+function Exit-SingleInstance {
+  param($Mutex)
+  if ($null -eq $Mutex) { return }
+  try { $Mutex.ReleaseMutex() } catch { }
+  try { $Mutex.Dispose() } catch { }
+}
+
+function Test-InteractiveConsole {
+  # Nur mit echter, nicht umgeleiteter Konsole auf eine Taste warten (automatische Laeufe duerfen nie haengen)
+  try { return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) } catch { return $false }
+}
+
+function Test-InstallIsAdmin {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch { return $false }
+}
+
+# ================================================================ Konsole
+
+function Wait-InstallKey {
+  if (-not (Test-InteractiveConsole)) { return }
+  Write-Host ''
+  Write-Host 'Taste drücken zum Beenden …'
+  try {
+    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }   # waehrend des Laufs gedrueckte Tasten verwerfen
+    [void][Console]::ReadKey($true)
+  } catch { }
+}
+
+function Write-InstallLines {
+  # Zeilen @{ Text; Color } ausgeben und ins Log schreiben
+  param([object[]]$Lines)
+  foreach ($l in @($Lines)) {
+    if ($null -eq $l) { continue }
+    try { Write-Host ([string]$l.Text) -ForegroundColor ([ConsoleColor]$l.Color) } catch { Write-Host ([string]$l.Text) }
+    if ([string]$l.Text) { Write-Log -Message ('Zusammenfassung: ' + [string]$l.Text) }
+  }
+}
+
+function Unblock-ScriptFiles {
+  # Zone.Identifier (aus dem Internet geladen) von allen Dateien des Script-Ordners entfernen; .git bleibt aussen vor
+  param([Parameter(Mandatory)][string]$Root)
+  try {
+    Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.FullName -notmatch '\\\.git(\\|$)' } |
+      Unblock-File -ErrorAction SilentlyContinue
+  } catch { }
+}
+
+# ================================================================ Anzeige (Render-Callback der Engine)
+
+function Show-InstallScreen {
+  <# Zeichnet Kopfzeile, Voraussetzungen und Programme. Ohne echte Konsole (Ausgabe umgeleitet) stattdessen
+     Klartext: jede Programm-Zeile einmal, sobald sie einen Endstatus erreicht. Wirft nie. #>
+  param($State)
+  $ctx = $Script:InstallCtx
+  if ($null -eq $ctx -or $null -eq $State) { return }
+  try {
+    Update-RuntimeRow -State $State
+    if ($ctx.Plain) { Write-PlainProgress -State $State; return }
+    $items = @($State.Items.Values)
+    $c = Get-RunCounts -Items $items
+    $note = [string]$State.Note
+    if (-not $note) { $note = [string]$ctx.Phase }
+    if ($ctx.DryRun) { $note = 'DryRun' + $(if ($note) { ' | ' + $note } else { '' }) }
+    $header = Format-Header -Done $c.Done -Total $c.Total -Failed $c.Failed -Elapsed ((Get-Date) - $ctx.StartTime) -Note $note
+    Write-Screen -Header $header -PrereqRows ([hashtable[]]@($ctx.PrereqRows)) -Items ([hashtable[]]$items)
+  } catch {
+    if (-not $ctx.RenderError) { $ctx.RenderError = $true; Write-Log -Level Warn -Message ('Anzeige: ' + $_.Exception.Message) }
+  }
+}
+
+function Write-PlainProgress {
+  param($State)
+  $ctx = $Script:InstallCtx
+  foreach ($it in @($State.Items.Values)) {
+    $st = [string]$it.Status
+    if ($Script:StatusTerminal -notcontains $st) { continue }
+    if ([string]$ctx.Printed[[string]$it.Key] -eq $st) { continue }
+    $ctx.Printed[[string]$it.Key] = $st
+    $line = '  {0}: {1}' -f $it.Name, $st
+    if ($it.Method) { $line += ' (' + $it.Method + ')' }
+    if ($it.Message) { $line += ' – ' + $it.Message }
+    Write-Host $line -ForegroundColor (Get-StatusColor -Status $st)
+  }
+}
+
+function Update-RuntimeRow {
+  # Waehrend des Laufzeiten-Batches: Zeile "Laufzeiten" mit x/y aktualisieren
+  param($State)
+  $ctx = $Script:InstallCtx
+  if ($null -eq $ctx -or -not $ctx.RuntimeActive -or $ctx.RuntimeRowIndex -lt 0) { return }
+  $items = @(foreach ($k in @($ctx.RuntimeKeys)) { $State.Items[$k] })
+  $rs = Get-RuntimeRowState -Items $items -DryRun ([bool]$ctx.DryRun)
+  $row = $ctx.PrereqRows[$ctx.RuntimeRowIndex]
+  $row.Status = $rs.Status
+  $row.Message = $rs.Message
+}
+
+function Add-PrereqRow {
+  param([Parameter(Mandatory)][string]$Name, [string]$Status = 'Prüfe', [string]$Message = '')
+  return $Script:InstallCtx.PrereqRows.Add((New-PrereqItem -Name $Name -Status $Status -Message $Message))
+}
+
+function Set-PrereqRow {
+  # Endergebnis einer Zeile eintragen (im Klartext-Modus auch ausgeben) und protokollieren
+  param([int]$Index, [Parameter(Mandatory)][hashtable]$Item)
+  $ctx = $Script:InstallCtx
+  $ctx.PrereqRows[$Index] = $Item
+  if ($ctx.Plain) {
+    $t = '[Voraussetzung] {0}: {1}' -f $Item.Name, $Item.Status
+    if ($Item.Message) { $t += ' – ' + $Item.Message }
+    Write-Host $t -ForegroundColor (Get-StatusColor -Status ([string]$Item.Status))
+  }
+}
+
+function Invoke-PrereqStep {
+  <# Eine Zeile der Voraussetzungen: 'Prüfe' anzeigen, Aktion ausfuehren (liefert ein Prereq-Item), Ergebnis
+     anzeigen, auf Strg+C pruefen. Eine unerwartete Exception wird zur Warnung. Rueckgabe: das Item. #>
+  param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][scriptblock]$Action)
+  $idx = Add-PrereqRow -Name $Name
+  Show-InstallScreen -State $State
+  $item = $null
+  try {
+    $out = @(& $Action)
+    $hs = @($out | Where-Object { $_ -is [hashtable] })
+    if ($hs.Count -gt 0) { $item = $hs[-1] }
+  } catch {
+    Write-Log -Level Warn -Message ('Voraussetzung {0}: unerwarteter Fehler: {1}' -f $Name, $_.Exception.Message)
+    $item = New-PrereqItem -Name $Name -Status 'Manuell nötig' -Progress 100 -Message ('Warnung: unerwarteter Fehler: ' + $_.Exception.Message)
+  }
+  if ($null -eq $item) { $item = New-PrereqItem -Name $Name -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: kein Ergebnis' }
+  if (-not $item.Name) { $item.Name = $Name }
+  Set-PrereqRow -Index $idx -Item $item
+  Show-InstallScreen -State $State
+  Test-EngineCancelKey -State $State
+  return $item
+}
+
+# ================================================================ Phasen
+
+function Test-StopAfterPrereq {
+  param([hashtable]$Item, $State, [hashtable]$Result)
+  if ([bool]$Item.Critical -and [string]$Item.Status -eq 'Fehlgeschlagen') { $Result.Abort = $Item; return $true }
+  if ($State.Cancel) { $Result.Cancelled = $true; return $true }
+  return $false
+}
+
+function Invoke-Phase0 {
+  <# Voraussetzungen der Reihe nach: TLS, System, Speicherplatz, Internet, Systemzeit, Neustart, winget, Chocolatey,
+     Hilfsprogramme. Fuellt State.Tools. Rueckgabe: @{ Abort (kritisches Item oder $null); Cancelled; RebootPending } #>
+  param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Programs, [bool]$DryRun, [bool]$IsAdmin)
+  $res = @{ Abort = $null; Cancelled = $false; RebootPending = $false }
+  $tools = $State.Tools
+  Enable-Tls12
+
+  $it = Invoke-PrereqStep -State $State -Name 'System' -Action {
+    $x = Test-SystemRequirements
+    if ($DryRun) { $x = ConvertTo-DryRunSystemItem -Item $x -IsAdmin $IsAdmin }
+    $x
+  }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+  $it = Invoke-PrereqStep -State $State -Name 'Speicherplatz' -Action { Test-FreeSpace }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+  $it = Invoke-PrereqStep -State $State -Name 'Internet' -Action { Test-InternetConnection }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+  $it = Invoke-PrereqStep -State $State -Name 'Systemzeit' -Action { Sync-SystemTime -DryRun:$DryRun }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+  $it = Invoke-PrereqStep -State $State -Name 'Neustart' -Action { Test-PendingReboot }
+  $res.RebootPending = ([string]$it.Status -ne 'Erfolgreich')
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+
+  $it = Invoke-PrereqStep -State $State -Name 'winget' -Action {
+    $w = Initialize-Winget -DryRun:$DryRun
+    $tools.Winget = $w.Path
+    $tools.WingetVersion = $w.Version
+    $tools.WingetCanDownload = [bool]($w.Path -and (Test-WingetSupportsDownload -Version $w.Version))
+    $w.Item
+  }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+
+  $it = Invoke-PrereqStep -State $State -Name 'Chocolatey' -Action {
+    if (Test-ChocoNeeded -WingetPath ([string]$tools.Winget) -Programs $Programs) {
+      $c = Initialize-Choco -DryRun:$DryRun
+      $tools.Choco = $c.Path
+      $tools.ChocoInstallable = ([bool]$c.Path -or $DryRun)
+      $c.Item
+    } else {
+      # nicht noetig: bei spaeterem Bedarf in der Kette richtet der Installations-Worker Chocolatey einmalig ein
+      $tools.ChocoInstallable = $true
+      $exe = Join-Path $env:ProgramData 'chocolatey\bin\choco.exe'
+      if (Test-Path -LiteralPath $exe) {
+        $tools.Choco = $exe
+        New-PrereqItem -Name 'Chocolatey' -Status 'Erfolgreich' -Progress 100 -Message 'nicht nötig (vorhanden, wird bei Bedarf genutzt)'
+      } else {
+        New-PrereqItem -Name 'Chocolatey' -Status 'Erfolgreich' -Progress 100 -Message 'nicht nötig (wird bei Bedarf eingerichtet)'
+      }
+    }
+  }
+  if (Test-StopAfterPrereq $it $State $res) { return $res }
+
+  $it = Invoke-PrereqStep -State $State -Name 'Hilfsprogramme' -Action { Test-Helpers }
+  [void](Test-StopAfterPrereq $it $State $res)
+  return $res
+}
+
+function Invoke-ToolDiscovery {
+  # -SkipPrereq: nichts pruefen oder einrichten, nur winget/Chocolatey suchen
+  param([Parameter(Mandatory)]$State)
+  $tools = $State.Tools
+  Enable-Tls12
+  [void](Invoke-PrereqStep -State $State -Name 'Prüfungen' -Action {
+      New-PrereqItem -Name 'Prüfungen' -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: übersprungen (-SkipPrereq) – es wird nichts eingerichtet'
+    })
+  [void](Invoke-PrereqStep -State $State -Name 'winget' -Action {
+      $f = Find-WorkingWinget
+      if ($null -ne $f -and $f.Path) {
+        $tools.Winget = $f.Path
+        $tools.WingetVersion = $f.Version
+        $tools.WingetCanDownload = [bool](Test-WingetSupportsDownload -Version $f.Version)
+        New-PrereqItem -Name 'winget' -Status 'Erfolgreich' -Progress 100 -Message ('winget {0} gefunden' -f $f.Version)
+      } else {
+        New-PrereqItem -Name 'winget' -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: winget nicht gefunden – nur Choco/Direkt'
+      }
+    })
+  [void](Invoke-PrereqStep -State $State -Name 'Chocolatey' -Action {
+      $tools.ChocoInstallable = $true
+      $exe = Join-Path $env:ProgramData 'chocolatey\bin\choco.exe'
+      if (Test-Path -LiteralPath $exe) {
+        $tools.Choco = $exe
+        New-PrereqItem -Name 'Chocolatey' -Status 'Erfolgreich' -Progress 100 -Message 'vorhanden'
+      } else {
+        New-PrereqItem -Name 'Chocolatey' -Status 'Erfolgreich' -Progress 100 -Message 'nicht vorhanden (wird bei Bedarf eingerichtet)'
+      }
+    })
+}
+
+function Invoke-ProgramPhase {
+  # Inventar -> Laufzeiten-Batch -> Haupt-Batch (beide ueber Invoke-Run, also mit Wiederholungen)
+  param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Runtimes, [int]$MaxParallel, [int]$Retries)
+  $ctx = $Script:InstallCtx
+  $tools = $State.Tools
+  $render = { param($s) Show-InstallScreen -State $s }
+
+  $ctx.Phase = 'Inventar'
+  [void](Invoke-PrereqStep -State $State -Name 'Inventar' -Action {
+      $inv = $null
+      try { $inv = Get-InstalledInventory -WingetPath ([string]$tools.Winget) -ChocoPath ([string]$tools.Choco) }
+      catch { Write-Log -Level Warn -Message ('Inventar: ' + $_.Exception.Message) }
+      if ($null -eq $inv) {
+        New-PrereqItem -Name 'Inventar' -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: Inventar nicht lesbar – alle Programme werden geprüft'
+      } else {
+        $n = Set-InstalledFromInventory -State $State -Keys @($State.Items.Keys) -Inventory $inv
+        New-PrereqItem -Name 'Inventar' -Status 'Erfolgreich' -Progress 100 -Message ('{0} von {1} Programmen bereits installiert' -f $n, $State.Items.Count)
+      }
+    })
+  if ($State.Cancel) { return }
+
+  # Laufzeiten zuerst (aus der Liste und ueber needs: angefordert)
+  $runtimeKeys = @(@($Runtimes) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Key } |
+      Where-Object { $_ -and $State.Items.Contains($_) } | Select-Object -Unique)
+  $ctx.RuntimeKeys = $runtimeKeys
+  $ctx.RuntimeRowIndex = Add-PrereqRow -Name 'Laufzeiten'
+  if ($runtimeKeys.Count -gt 0) {
+    $pending = @($runtimeKeys | Where-Object { [string]$State.Items[$_].Status -eq 'Wartend' })
+    if ($pending.Count -gt 0) {
+      $ctx.Phase = 'Laufzeiten'
+      $ctx.RuntimeActive = $true
+      try { Invoke-Run -State $State -Keys $pending -MaxParallel $MaxParallel -Retries $Retries -Render $render }
+      finally { $ctx.RuntimeActive = $false }
+    }
+  }
+  $rs = Get-RuntimeRowState -Items @(foreach ($k in $runtimeKeys) { $State.Items[$k] }) -DryRun ([bool]$State.Options.DryRun)
+  Set-PrereqRow -Index $ctx.RuntimeRowIndex -Item (New-PrereqItem -Name 'Laufzeiten' -Status $rs.Status -Progress 100 -Message $rs.Message)
+  Write-Log -Message ('Laufzeiten: {0} - {1}' -f $rs.Status, $rs.Message)
+  if ($State.Cancel) { return }
+
+  $ctx.Phase = 'Programme'
+  $mainKeys = @(@($State.Items.Keys) | Where-Object { $runtimeKeys -notcontains $_ -and [string]$State.Items[$_].Status -eq 'Wartend' })
+  if ($mainKeys.Count -gt 0) { Invoke-Run -State $State -Keys $mainKeys -MaxParallel $MaxParallel -Retries $Retries -Render $render }
+  $ctx.Phase = ''
+  Show-InstallScreen -State $State
+}
+
+# ================================================================ Ablauf
+
+function Invoke-InstallRun {
+  <# Lauf nach Elevation und Mutex (Libs sind geladen): Log, Liste, Anzeige, Phase 0, Programme; im finally
+     Stop-Engine, Anzeige zuruecksetzen, Zusammenfassung, Programme_fehlgeschlagen.txt. Rueckgabe: Exit-Code. #>
+  param([string]$ScriptDir, [string]$ListPath, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq, [bool]$IsAdmin)
+  $plain = $true
+  try { $plain = [Console]::IsOutputRedirected } catch { $plain = $true }
+  $logPath = Initialize-Log -Directory (Join-Path $ScriptDir 'logs')
+  $version = ''
+  try { $vf = Join-Path $ScriptDir 'VERSION.txt'; if (Test-Path -LiteralPath $vf) { $version = ([IO.File]::ReadAllText($vf)).Trim() } } catch { }
+  Write-Log -Message ('Install.ps1 {0}: ListFile={1} MaxParallel={2} Retries={3} DryRun={4} SkipPrereq={5} Admin={6} Ordner={7} PS={8}' -f
+    $version, $ListPath, $MaxParallel, $Retries, $DryRun, $SkipPrereq, $IsAdmin, $ScriptDir, $PSVersionTable.PSVersion)
+
+  # Liste
+  $programs = @()
+  $listError = ''
+  if (-not (Test-Path -LiteralPath $ListPath -PathType Leaf)) {
+    $listError = 'Programmliste nicht gefunden: {0}' -f $ListPath
+  } else {
+    try { $programs = @(Read-ProgramList -Path $ListPath) } catch { $listError = 'Programmliste nicht lesbar: {0} ({1})' -f $ListPath, $_.Exception.Message }
+    if (-not $listError -and $programs.Count -eq 0) { $listError = 'Die Programmliste enthält keine Programme: {0}' -f $ListPath }
+  }
+  if ($listError) {
+    Write-Log -Level Error -Message $listError
+    Write-Host $listError -ForegroundColor Red
+    Write-Host 'programme.txt muss im selben Ordner wie Start.bat liegen (oder: Start.bat -ListFile <Datei>).'
+    Write-Host ('Log: {0}' -f $logPath)
+    return 1
+  }
+  $runtimes = @(Get-RuntimePrograms -Programs $programs)
+  $listKeys = @($programs | ForEach-Object { [string]$_.Key })
+  $allPrograms = @($programs) + @($runtimes | Where-Object { $listKeys -notcontains [string]$_.Key })
+  Write-Log -Message ('Liste: {0} Programme, Laufzeiten: {1}, gesamt {2}' -f $programs.Count, $runtimes.Count, $allPrograms.Count)
+
+  $tools = @{ Winget = $null; WingetVersion = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $false }
+  $state = New-SyncState -Programs ([pscustomobject[]]$allPrograms) -Tools $tools -Options @{
+    DryRun = $DryRun; LibDir = (Join-Path $ScriptDir 'lib'); MaxAttempts = (1 + $Retries)
+  }
+  $Script:InstallCtx = @{
+    PrereqRows = (New-Object System.Collections.ArrayList); Plain = $plain; DryRun = $DryRun; Phase = 'Voraussetzungen'
+    StartTime = (Get-Date); RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+  }
+
+  $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false
+  $screenOn = $false; $ctrlCSet = $false; $prevCtrlC = $false
+  try {
+    if ($plain) {
+      $mode = ''
+      if ($DryRun) { $mode = ' (DryRun)' }
+      Write-Host ('Reinstall-Script{0}: {1} Programme aus {2}' -f $mode, $allPrograms.Count, $ListPath)
+    } else {
+      Initialize-Screen
+      $screenOn = $true
+    }
+    try { $prevCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true; $ctrlCSet = $true } catch { $ctrlCSet = $false }
+
+    if ($SkipPrereq) {
+      Invoke-ToolDiscovery -State $state
+    } else {
+      $p0 = Invoke-Phase0 -State $state -Programs $programs -DryRun $DryRun -IsAdmin $IsAdmin
+      $rebootPending = [bool]$p0.RebootPending
+      if ($null -ne $p0.Abort) { $aborted = $true; $abortReason = '{0}: {1}' -f $p0.Abort.Name, $p0.Abort.Message }
+      elseif ($p0.Cancelled) { $aborted = $true }   # Grund steht als "Abgebrochen mit Strg+C" in der Zusammenfassung
+    }
+    Write-Log -Message ('Werkzeuge: winget={0} ({1}, download={2}) choco={3} chocoInstallierbar={4}' -f
+      $state.Tools.Winget, $state.Tools.WingetVersion, $state.Tools.WingetCanDownload, $state.Tools.Choco, $state.Tools.ChocoInstallable)
+
+    if (-not $aborted -and -not $state.Cancel) {
+      $programsStarted = $true
+      Invoke-ProgramPhase -State $state -Runtimes $runtimes -MaxParallel $MaxParallel -Retries $Retries
+    }
+  } catch {
+    $aborted = $true
+    $abortReason = 'Unerwarteter Fehler: ' + $_.Exception.Message
+    Write-Log -Level Error -Message ($abortReason + ' | ' + $_.ScriptStackTrace)
+  } finally {
+    $cancelled = [bool]$state.Cancel
+    try { Stop-Engine -State $state } catch { Write-Log -Level Error -Message ('Stop-Engine: ' + $_.Exception.Message) }
+    if ($screenOn) { Restore-Screen }
+    if ($ctrlCSet) { try { [Console]::TreatControlCAsInput = $prevCtrlC } catch { } }
+  }
+
+  $items = @($state.Items.Values)
+  $failedPath = $null
+  if ($programsStarted) {
+    $failedFile = Join-Path $ScriptDir 'Programme_fehlgeschlagen.txt'
+    try { $failedPath = Update-FailedListFile -Path $failedFile -Programs @(Select-FailedPrograms -Items $items) -DryRun $DryRun }
+    catch { Write-Log -Level Error -Message ('Programme_fehlgeschlagen.txt: ' + $_.Exception.Message) }
+  }
+  $reboot = ([bool]$state.RebootRequired -or $rebootPending)
+  $lines = Get-SummaryLines -Items $items -PrereqRows @($Script:InstallCtx.PrereqRows) -RebootNeeded $reboot -DryRun $DryRun `
+    -FailedListPath $failedPath -LogPath $logPath -ProgramsStarted $programsStarted -AbortReason $abortReason -Cancelled $cancelled
+  Write-InstallLines -Lines $lines
+  $code = Get-InstallExitCode -Items $items -Aborted ($aborted -or $cancelled)
+  Write-Log -Message ('Ende, Exit-Code {0}' -f $code)
+  return $code
+}
+
+function Invoke-InstallMain {
+  <# Parameter normalisieren, ggf. als Administrator neu starten, Dateien entsperren, Einzelinstanz, Libs laden,
+     Lauf, Mutex freigeben, auf Taste warten. Rueckgabe: Exit-Code. #>
+  param([string]$ScriptPath, [string]$ScriptDir, [string]$ListFile, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq)
+  $ProgressPreference = 'SilentlyContinue'
+  $listPath = Resolve-ListFilePath -ListFile $ListFile -ScriptDir $ScriptDir
+  $MaxParallel = Limit-IntRange -Value $MaxParallel -Min 1 -Max 10
+  $Retries = Limit-IntRange -Value $Retries -Min 0 -Max 5
+  $prevEnc = $null
+  try { $prevEnc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { $prevEnc = $null }
+  try {
+    $isAdmin = Test-InstallIsAdmin
+    if (Test-ElevationNeeded -IsAdmin $isAdmin -DryRun $DryRun) {
+      $argLine = Get-ElevationArguments -ScriptPath $ScriptPath -ListFile $listPath -MaxParallel $MaxParallel -Retries $Retries -SkipPrereq:$SkipPrereq
+      try {
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argLine -Verb RunAs -ErrorAction Stop | Out-Null
+        return 0
+      } catch {
+        Write-Host 'Das Script braucht Administratorrechte. Die Abfrage wurde abgelehnt oder ist fehlgeschlagen:' -ForegroundColor Red
+        Write-Host ('  ' + $_.Exception.Message)
+        Write-Host 'Bitte Start.bat erneut starten und die Abfrage mit "Ja" bestätigen.'
+        Wait-InstallKey
+        return 1
+      }
+    }
+
+    $libDir = Join-Path $ScriptDir 'lib'
+    $missing = @($Script:InstallLibNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $libDir $_) -PathType Leaf) })
+    if ($missing.Count -gt 0) {
+      Write-Host 'Bitte die ZIP-Datei zuerst komplett entpacken (Rechtsklick > Alle extrahieren) und dann Start.bat im entpackten Ordner starten.' -ForegroundColor Red
+      Write-Host ('Es fehlt: lib\' + ($missing -join ', lib\'))
+      Wait-InstallKey
+      return 1
+    }
+    if (-not $DryRun) { Unblock-ScriptFiles -Root $ScriptDir }
+
+    $mutex = Enter-SingleInstance -Name $Script:InstallMutexName
+    if ($null -eq $mutex) {
+      Write-Host 'Das Script läuft bereits (in einem anderen Fenster). Bitte warten, bis es fertig ist.' -ForegroundColor Yellow
+      Wait-InstallKey
+      return 1
+    }
+    $code = 1
+    try {
+      # Alle lib\*.ps1 in Namensreihenfolge - genau wie die Runspaces der Engine
+      foreach ($lib in @(Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' -File | Sort-Object Name)) { . $lib.FullName }
+      $code = @(Invoke-InstallRun -ScriptDir $ScriptDir -ListPath $listPath -MaxParallel $MaxParallel -Retries $Retries `
+          -DryRun $DryRun -SkipPrereq $SkipPrereq -IsAdmin $isAdmin)[-1]
+    } finally {
+      # vor der Tastenabfrage freigeben: ein offenes Fenster am Ende blockiert keinen neuen Lauf
+      Exit-SingleInstance -Mutex $mutex
+    }
+    Wait-InstallKey
+    return $code
+  } finally {
+    if ($null -ne $prevEnc) { try { [Console]::OutputEncoding = $prevEnc } catch { } }
+  }
+}
+
+# ================================================================ Start (nicht beim Dot-Sourcing)
+
+if ($MyInvocation.InvocationName -ne '.') {
+  $exitCode = 1
+  try {
+    $exitCode = @(Invoke-InstallMain -ScriptPath $PSCommandPath -ScriptDir $PSScriptRoot -ListFile $ListFile -MaxParallel $MaxParallel `
+        -Retries $Retries -DryRun ([bool]$DryRun) -SkipPrereq ([bool]$SkipPrereq))[-1]
+  } catch {
+    Write-Host ('Unerwarteter Fehler: ' + $_.Exception.Message) -ForegroundColor Red
+    try { Write-Log -Level Error -Message ('Unerwarteter Fehler: ' + $_.Exception.Message + ' | ' + $_.ScriptStackTrace) } catch { }
+    Wait-InstallKey
+  }
+  exit ([int]$exitCode)
+}
