@@ -740,6 +740,56 @@ Describe 'Start.bat mit -DryRun (keine Erhoehung)' {
     $r.Output | Should Match 'ELEVATE'
     $r.Output | Should Not Match 'unerwartet|unexpected'
   }
+
+  # Startfehler von powershell.exe (nicht gefunden = 9009, Absturz beim Laden = NTSTATUS 0xC...) -> Meldung + pause, damit
+  # das Fenster nicht einfach verschwindet. Die Test-Kopie liefert den Exit-Code nach dem (ausgegebenen) Start.
+  function New-InstrTextWithExit {
+    param([int]$Code)
+    return ($instrText -replace '(?m)^echo RUN %\*\s*$', ('echo RUN %*& cmd /c exit {0}' -f $Code))
+  }
+  It 'Start.bat: Exit 9009 (powershell.exe nicht gefunden) -> Hinweis mit pause statt stillem Ende, Exit 1' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'fail a' -BatText (New-InstrTextWithExit 9009)
+    $r = Invoke-StartBat -Dir $dir -Arguments '-DryRun'
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'RUN -DryRun'
+    $r.Output | Should Match 'PowerShell konnte nicht gestartet werden'
+    $r.Output | Should Match '9009'
+    $r.Output | Should Match '(?i)(Press any key|Taste)'   # pause lief
+    $r.ExitCode | Should Be 1
+  }
+  It 'Start.bat: Absturz beim Start (NTSTATUS -1073741515 = DLL fehlt) -> ebenfalls Hinweis mit pause' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'fail b' -BatText (New-InstrTextWithExit -1073741515)
+    $r = Invoke-StartBat -Dir $dir -Arguments '-DryRun'
+    $r.Output | Should Match 'PowerShell konnte nicht gestartet werden'
+    $r.Output | Should Match '(?i)(Press any key|Taste)'
+    $r.ExitCode | Should Be 1
+  }
+  It 'Start.bat: normale Exit-Codes von Install.ps1 (0, 1, 7) werden ohne Hinweis und ohne pause durchgereicht' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    foreach ($code in 0, 1, 7) {
+      $dir = New-FakeInstallDir -Name ('ok ' + $code) -BatText (New-InstrTextWithExit $code)
+      $r = Invoke-StartBat -Dir $dir -Arguments '-DryRun'
+      $r.Output | Should Not Match 'nicht gestartet'
+      $r.Output | Should Not Match '(?i)(Press any key|Taste)'
+      $r.ExitCode | Should Be $code
+    }
+  }
+  It 'echtes Start.bat -DryRun ohne powershell.exe im PATH: Hinweis + pause statt stillem Ende (nichts wird gestartet)' {
+    $dir = New-FakeInstallDir -Name 'nopath' -BatText ([IO.File]::ReadAllText($src))
+    $empty = Join-Path $TestDrive 'leerer pfad'
+    New-Item -ItemType Directory -Path $empty -Force | Out-Null
+    $oldPath = $env:PATH
+    try {
+      $env:PATH = $empty
+      $r = Invoke-StartBat -Dir $dir -Arguments '-DryRun'
+    } finally { $env:PATH = $oldPath }
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Not Match 'FAKE-INSTALL'
+    $r.Output | Should Match 'PowerShell konnte nicht gestartet werden'
+    $r.ExitCode | Should Be 1
+  }
 }
 
 # ------------------------------------------------------------------ Ende zu Ende (DryRun, nichts wird veraendert)
