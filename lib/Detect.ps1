@@ -126,6 +126,19 @@ function Get-InstalledInventory {
     }
 }
 
+function Get-ProgramCoreName {
+    # Kernname eines Programmnamens: alles ab " – " bzw. " - " und eine abschliessende Klammer (z. B. " (EU)")
+    # entfernt, getrimmt. "VALORANT (EU) – bringt Riot Client mit" -> "VALORANT".
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $core = $Name.Trim()
+    $core = ($core -split '\s[–-]\s', 2)[0]
+    $core = [regex]::Replace($core, '\s*\([^()]*\)\s*$', '')
+    return $core.Trim()
+}
+
 function Test-ProgramInstalled {
     [CmdletBinding()]
     param(
@@ -139,9 +152,14 @@ function Test-ProgramInstalled {
     $cid = [string]$Program.ChocoId
     if ($cid -and $Inventory.ChocoIds -and $Inventory.ChocoIds.Contains($cid)) { return 'choco' }
 
+    # Namensmuster: der volle Name und zusaetzlich der Kernname (ohne " (EU)" / " – Kommentar"), je mindestens 4 Zeichen
     $name = ([string]$Program.Name).Trim()
-    if ($name.Length -ge 4) {
-        $pattern = [Management.Automation.WildcardPattern]::Escape($name) + '*'
+    $candidates = New-Object 'Collections.Generic.List[string]'
+    if ($name.Length -ge 4) { $candidates.Add($name) }
+    $core = Get-ProgramCoreName -Name $name
+    if ($core.Length -ge 4 -and $core -ne $name) { $candidates.Add($core) }
+    foreach ($cand in $candidates) {
+        $pattern = [Management.Automation.WildcardPattern]::Escape($cand) + '*'
         foreach ($n in @($Inventory.ArpNames)) {
             if ($n -and ($n -like $pattern)) { return 'registry' }
         }

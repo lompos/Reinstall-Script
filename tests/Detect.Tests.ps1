@@ -45,6 +45,51 @@ Describe 'Test-ProgramInstalled' {
     }
 }
 
+Describe 'Get-ProgramCoreName' {
+    It 'entfernt eine abschliessende Klammer und alles nach " – " bzw. " - "' {
+        Get-ProgramCoreName -Name 'VALORANT (EU) – bringt Riot Client + Vanguard mit' | Should Be 'VALORANT'
+        Get-ProgramCoreName -Name 'VALORANT (EU)' | Should Be 'VALORANT'
+        Get-ProgramCoreName -Name 'Foo Bar - Zusatz' | Should Be 'Foo Bar'
+        Get-ProgramCoreName -Name 'Foo Bar – Zusatz (x64)' | Should Be 'Foo Bar'
+    }
+    It 'laesst Namen ohne Klammer/Trennzeichen unveraendert (auch 7-Zip)' {
+        Get-ProgramCoreName -Name '7-Zip' | Should Be '7-Zip'
+        Get-ProgramCoreName -Name 'Visual Studio Code' | Should Be 'Visual Studio Code'
+    }
+    It 'entfernt nur eine abschliessende Klammer, nicht eine mittendrin' {
+        Get-ProgramCoreName -Name 'Foo (Beta) Studio' | Should Be 'Foo (Beta) Studio'
+    }
+    It 'liefert leer fuer leere Eingabe' {
+        Get-ProgramCoreName -Name '' | Should BeNullOrEmpty
+        Get-ProgramCoreName -Name $null | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Test-ProgramInstalled: Kernname (Klammer/Kommentar im Namen)' {
+    $inv = [pscustomobject]@{
+        WingetIds = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+        ArpNames  = @('VALORANT', 'Riot Client', 'Foo')
+        AppxNames = @('Contoso.Widgets')
+        ChocoIds  = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+    }
+    It 'findet VALORANT (EU) – Kommentar ueber den Kernnamen VALORANT' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='RiotGames.Valorant.EU';Name='VALORANT (EU) – bringt Riot Client + Vanguard mit'}) -Inventory $inv | Should Be 'registry'
+        Test-ProgramInstalled -Program ([pscustomobject]@{WingetId='RiotGames.Valorant.EU';Name='VALORANT (EU)'}) -Inventory $inv | Should Be 'registry'
+    }
+    It 'findet auch ueber Appx-Namen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Contoso.Widgets (Store) - Zusatz'}) -Inventory $inv | Should Be 'appx'
+    }
+    It 'ignoriert Kernnamen unter 4 Zeichen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Foo (Beta)'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'behandelt Wildcards im Kernnamen als Text' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='VALOR* (EU)'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'findet nichts, wenn weder Name noch Kernname passen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Unbekannt (EU) – irgendwas'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+}
+
 Describe 'Get-InstalledInventory' {
     It 'liefert ohne winget/choco leere Mengen statt Fehler' {
         $inv = Get-InstalledInventory -WingetPath $null -ChocoPath $null
