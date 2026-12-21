@@ -12,6 +12,21 @@ function New-FakeResponse {
   return $o
 }
 
+# Eine auf jedem Windows/Runner vorhandene, von Microsoft signierte Datei fuer die Signatur-Tests (powershell.exe zuerst);
+# $null, wenn kein Kandidat gueltig signiert ist -> die Tests melden dann "inconclusive" statt zu scheitern.
+function Get-SignedTestExe {
+  foreach ($f in @((Join-Path $PSHOME 'powershell.exe'), (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'),
+      (Join-Path $env:windir 'explorer.exe'), (Join-Path $env:windir 'System32\cmd.exe'))) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+    try {
+      $s = Get-AuthenticodeSignature -LiteralPath $f -ErrorAction Stop
+      if ([string]$s.Status -eq 'Valid' -and $s.SignerCertificate -and [string]$s.SignerCertificate.Subject -match 'Microsoft') { return $f }
+    } catch { }
+  }
+  return $null
+}
+$script:SignedExe = Get-SignedTestExe
+
 # ------------------------------------------------------------------ Tests aus dem Plan (wörtlich)
 
 Describe 'Get-ExitCodeInfo' {
@@ -60,7 +75,10 @@ Describe 'Invoke-InstallJob Timeout' {
 }
 Describe 'Test-DownloadTrust' {
   It 'zip ohne Hash wird abgelehnt' { $z = Join-Path $TestDrive 'a.zip'; Set-Content $z 'x'; (Test-DownloadTrust -Path $z -Sha256 $null).Ok | Should Be $false }
-  It 'signierte exe ist ok' { (Test-DownloadTrust -Path "$env:windir\System32\notepad.exe" -Sha256 $null).Ok | Should Be $true }
+  It 'signierte exe ist ok' {
+    if (-not $script:SignedExe) { Set-TestInconclusive -Message 'keine gueltig signierte Microsoft-Datei auf diesem System'; return }
+    (Test-DownloadTrust -Path $script:SignedExe -Sha256 $null).Ok | Should Be $true
+  }
 }
 
 # ------------------------------------------------------------------ Zusätzliche Tests
@@ -74,6 +92,13 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
   }
   It 'bereits installiert: 0x8A15010D, 0x8A15002B, 0x8A15010E (Downgrade)' {
     foreach ($c in @(0x8A15010D, 0x8A15002B, 0x8A15010E)) { (Get-ExitCodeInfo $c).Result | Should Be 'AlreadyInstalled' }
+  }
+  It 'neuere Version bereits installiert: 1638 und 0x80070666 (VC++/.NET), auch vorzeichenlos' {
+    foreach ($c in @(1638, 0x80070666, -2147023258, 2147944038, 2147944038L)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'AlreadyInstalled'; $r.Retry | Should Be $false; $r.Reboot | Should Be $false
+      $r.Message | Should Match 'Neuere Version'
+    }
   }
   It 'Busy mit Retry: 0x8A150102, 0x8A150101, 0x8A150103, 0x8A150111' {
     foreach ($c in @(0x8A150102, 0x8A150101, 0x8A150103, 0x8A150111)) {
@@ -300,20 +325,6 @@ Describe 'Resolve-DirectSource' {
     $r.ManualUrl | Should Match 'Mainboard'
   }
   It 'unbekannt ohne Url -> $null' { Resolve-DirectSource -Program ([pscustomobject]@{ Name = 'Gibts Nicht'; WingetId = 'Gibts.Nicht' }) | Should BeNullOrEmpty }
-}
-
-Describe 'Resolve-GitHubReleaseAsset' {
-  It 'liefert die passende Asset-URL' {
-    Mock Invoke-RestMethod { [pscustomobject]@{ assets = @(
-      [pscustomobject]@{ name = 'tool-arm64.zip'; browser_download_url = 'https://github.com/o/r/releases/download/v1/tool-arm64.zip' },
-      [pscustomobject]@{ name = 'tool-x64-setup.exe'; browser_download_url = 'https://github.com/o/r/releases/download/v1/tool-x64-setup.exe' }) } }
-    Resolve-GitHubReleaseAsset -Repo 'o/r' -Pattern 'x64.*\.exe$' | Should Be 'https://github.com/o/r/releases/download/v1/tool-x64-setup.exe'
-    Assert-MockCalled Invoke-RestMethod -Scope It -Times 1 -ParameterFilter { $Uri -eq 'https://api.github.com/repos/o/r/releases/latest' }
-  }
-  It 'Fehler -> $null' {
-    Mock Invoke-RestMethod { throw 'offline' }
-    Resolve-GitHubReleaseAsset -Repo 'o/r' -Pattern 'x' | Should BeNullOrEmpty
-  }
 }
 
 Describe 'Get-ChocoPackageName' {
@@ -651,8 +662,9 @@ Describe 'Direktquellen: nur offizielle Hosts und erwarteter Signierer' {
     (Resolve-DirectSource -Program ([pscustomobject]@{ Name = 'NVIDIA App'; Url = 'https://example.com/a.exe' })).ExpectedSigner | Should BeNullOrEmpty
   }
   It 'Test-DownloadTrust prüft den erwarteten Signierer' {
-    (Test-DownloadTrust -Path "$env:windir\System32\notepad.exe" -Sha256 '' -ExpectedSigner 'Microsoft').Ok | Should Be $true
-    $r = Test-DownloadTrust -Path "$env:windir\System32\notepad.exe" -Sha256 '' -ExpectedSigner 'NVIDIA'
+    if (-not $script:SignedExe) { Set-TestInconclusive -Message 'keine gueltig signierte Microsoft-Datei auf diesem System'; return }
+    (Test-DownloadTrust -Path $script:SignedExe -Sha256 '' -ExpectedSigner 'Microsoft').Ok | Should Be $true
+    $r = Test-DownloadTrust -Path $script:SignedExe -Sha256 '' -ExpectedSigner 'NVIDIA'
     $r.Ok | Should Be $false; $r.Reason | Should Match 'NVIDIA'
   }
   It 'Tabellen-Download übergibt ExpectedSigner an die Prüfung' {

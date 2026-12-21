@@ -116,3 +116,69 @@ Describe 'Build-Release' {
         $again | Should Be $zip
     }
 }
+
+Describe 'GitHub-Workflows (Textpruefung)' {
+    $wfDir = Join-Path $repoRoot '.github\workflows'
+    $releaseFile = Join-Path $wfDir 'release.yml'
+    $testFile    = Join-Path $wfDir 'test.yml'
+
+    function Get-WorkflowText {
+        param([string]$Path)
+        if (-not (Test-Path -LiteralPath $Path)) { return '' }
+        return ([IO.File]::ReadAllText($Path) -replace "`r`n", "`n")
+    }
+    function Get-TestStep {
+        # Block ab "- name: Tests (Pester 3.4.0)" bis zum naechsten "- name:" (oder Dateiende), Zeilen getrimmt
+        param([string]$Text)
+        $m = [regex]::Match($Text, '(?s)- name: Tests \(Pester 3\.4\.0\)\n(.*?)(?=\n\s*- name:|\z)')
+        if (-not $m.Success) { return '' }
+        return (($m.Groups[1].Value -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join "`n")
+    }
+
+    $rel  = Get-WorkflowText $releaseFile
+    $tst  = Get-WorkflowText $testFile
+    $relStep = Get-TestStep $rel
+    $tstStep = Get-TestStep $tst
+
+    It 'release.yml und test.yml existieren, ohne BOM' {
+        foreach ($f in $releaseFile, $testFile) {
+            Test-Path -LiteralPath $f | Should Be $true
+            $b = [IO.File]::ReadAllBytes($f)
+            ($b[0] -eq 0xEF -and $b[1] -eq 0xBB) | Should Be $false
+        }
+    }
+    It 'Tests-Schritt: $ErrorActionPreference = Continue als erste Zeile des Skripts (GitHub setzt sonst Stop)' {
+        foreach ($s in $relStep, $tstStep) {
+            $s | Should Not BeNullOrEmpty
+            $m = [regex]::Match($s, 'run: \|\n([^\n]+)')
+            $m.Success | Should Be $true
+            $m.Groups[1].Value | Should Be '$ErrorActionPreference = ''Continue'''
+        }
+    }
+    It 'Tests-Schritt in release.yml und test.yml ist identisch (muessen synchron bleiben)' {
+        $relStep | Should Be $tstStep
+    }
+    It 'test.yml: push auf jeden Branch und pull_request, windows-latest, shell powershell, nur lesende Rechte' {
+        $tst | Should Match "(?m)^on:"
+        $tst | Should Match "(?m)^  push:"
+        $tst | Should Match "(?m)^  pull_request:"
+        $tst | Should Match "branches:\s*\n\s*- '\*\*'"
+        $tst | Should Match 'runs-on: windows-latest'
+        $tst | Should Match 'shell: powershell'
+        $tst | Should Match "(?m)^permissions:\s*\n\s+contents: read"
+        $tst | Should Not Match 'contents: write'
+    }
+    It 'test.yml: kein Build- oder Release-Schritt' {
+        $tst | Should Not Match 'gh release'
+        $tst | Should Not Match 'Build-Release\.ps1'
+        $tst | Should Not Match 'GH_TOKEN'
+        $tst | Should Not Match '(?i)softprops|upload-artifact|release anlegen'
+    }
+    It 'release.yml: Release-Text aus kleiner Textdatei ohne BOM statt LIESMICH.txt' {
+        $rel | Should Not Match '--notes-file\s+LIESMICH\.txt'
+        $rel | Should Match '--notes-file'
+        $rel | Should Match 'UTF8Encoding \$false'
+        $rel | Should Match 'LIESMICH\.txt in der ZIP'
+        $rel | Should Match 'Start\.bat doppelklicken'
+    }
+}

@@ -81,6 +81,8 @@ foreach ($e in @(
     @(0x8A15010D, 'AlreadyInstalled', $false, $false, 'Bereits installiert'),
     @(0x8A15002B, 'AlreadyInstalled', $false, $false, 'Bereits aktuell, kein Update nötig'),
     @(0x8A15010E, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),
+    @(1638,       'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # ERROR_PRODUCT_VERSION (VC++/.NET-Redistributables)
+    @(0x80070666, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # HRESULT dazu (-2147023258)
     @(0x8A150014, 'NotFound',         $false, $false, 'Kein passendes Paket gefunden'),
     @(1618,       'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150102, 'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
@@ -497,23 +499,6 @@ function Get-WebText {
 }
 
 # ---------------------------------------------------------------- Direktquellen
-
-function Resolve-GitHubReleaseAsset {
-  <# URL des ersten Assets des neuesten Releases, dessen Name auf -Pattern passt. $null bei Fehler. #>
-  param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Pattern)
-  try {
-    Enable-MethodsTls12
-    $rel = Invoke-RestMethod -Uri ('https://api.github.com/repos/{0}/releases/latest' -f $Repo) -UseBasicParsing -TimeoutSec 30 -UserAgent $Script:MethodsUserAgent -ErrorAction Stop
-    foreach ($a in @($rel.assets)) {
-      if ($null -eq $a) { continue }
-      $u = [string]$a.browser_download_url
-      if ([string]$a.name -match $Pattern -and $u -match '^https://') { return $u }
-    }
-  } catch {
-    Write-Log -Level Warn -Message ('GitHub-Release {0}: {1}' -f $Repo, $_.Exception.Message)
-  }
-  return $null
-}
 
 function Resolve-NvidiaAppUrl {
   # Sucht auf der Herstellerseite den aktuellen Link https://<...>.nvidia.com/...NVIDIA_app_v....exe (nur NVIDIA-Hosts)

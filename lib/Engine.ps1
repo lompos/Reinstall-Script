@@ -33,7 +33,8 @@ function New-EngineItem {
      plus Program, Chain, ChainIndex, Reason, Reboot, Retry (Ergebnis des Versuchs wiederholbar?), ManualUrl, HandedOver
      (Job liegt in der Warteschlange bzw. beim Installations-Worker) und RetryAny (in diesem Versuch war mindestens eine
      Methode wiederholbar gescheitert - ueber die Kette gesammelt, damit ein spaeterer deterministischer Fehler es nicht
-     ueberschreibt). #>
+     ueberschreibt) sowie WingetInstallTried (nach scheiterndem winget-'local'-Job wurde in diesem Versuch schon ein
+     'winget install' eingereiht). #>
   param([Parameter(Mandatory)]$Program, [int]$MaxAttempts = 3)
   $key = [string]$Program.Key
   $name = [string]$Program.Name
@@ -41,7 +42,7 @@ function New-EngineItem {
   return [hashtable]::Synchronized(@{
       Key = $key; Name = $name; Status = 'Wartend'; Progress = 0; Method = ''; Attempt = 1; MaxAttempts = $MaxAttempts; Message = ''
       Program = $Program; Chain = $null; ChainIndex = 0; Reason = ''; Reboot = $false; Retry = $false; ManualUrl = ''; HandedOver = $false
-      RetryAny = $false
+      RetryAny = $false; WingetInstallTried = $false
     })
 }
 
@@ -227,6 +228,20 @@ function Set-InstallOutcome {
   $next = [int]$Item.ChainIndex + 1
   # Wiederholbarkeit ueber die Kette sammeln: ein spaeterer deterministischer Fehler darf sie nicht ueberschreiben
   $Item.RetryAny = ([bool]$Item.RetryAny -or [bool]$Result.Retry)
+  # Scheitert der aus dem winget-Manifest gebaute lokale Installer (Kind 'local'), versucht es der Reihe nach einmal
+  # 'winget install' fuer dieselbe Paket-ID (eigene Pruefungen/Abhaengigkeiten von winget), bevor die Kette weitergeht oder
+  # der Versuch wiederholt wird. Einmal je Item und Versuch (WingetInstallTried, wird mit RetryAny zurueckgesetzt).
+  if ($method -eq 'winget' -and [string]$Job.Kind -eq 'local' -and -not [bool]$Item.WingetInstallTried -and
+      -not [string]::IsNullOrWhiteSpace([string]$Job.PackageId) -and -not $State.Cancel) {
+    $Item.WingetInstallTried = $true
+    $fallback = New-InstallJob -Key ([string]$Item.Key) -Method 'winget' -Kind 'winget-install' -AsLimitedUser ([bool]$Job.AsLimitedUser) -PackageId ([string]$Job.PackageId)
+    $Item.Reason = $reason; $Item.Progress = 100; $Item.HandedOver = $true
+    $Item.Message = '{0} - weiter mit winget install' -f $reason
+    $Item.Status = 'Lädt herunter'   # bleibt beim Installations-Worker, bis der neue Job durch ist
+    Write-Log -Message ('{0}: {1} - weiter mit winget install ({2})' -f $Item.Key, $reason, $fallback.PackageId)
+    $State.InstallQueue.Enqueue($fallback)
+    return
+  }
   $final = ([int]$Item.Attempt -ge [int]$Item.MaxAttempts)
   # weiter mit der naechsten Methode: NotFound/Failed ohne Retry immer; im letzten Versuch auch wiederholbare Fehler
   # (es gibt keine Wiederholung mehr, also soll die Kette noch ausgeschoepft werden)
@@ -317,7 +332,7 @@ function Invoke-ProgramWorker {
       return
     }
 
-    if ($idx -eq 0) { $item.RetryAny = $false }   # neuer Durchlauf der Kette (neuer Versuch)
+    if ($idx -eq 0) { $item.RetryAny = $false; $item.WingetInstallTried = $false }   # neuer Durchlauf der Kette (neuer Versuch)
     $lastReason = ''; $anyRetry = [bool]$item.RetryAny
     for ($i = $idx; $i -lt $chain.Count; $i++) {
       if ($State.Cancel) { return }
@@ -717,7 +732,7 @@ function Invoke-Run {
         continue
       }
       $it.Attempt = [int]$it.Attempt + 1
-      $it.ChainIndex = 0; $it.Chain = $null; $it.Progress = 0; $it.Message = ''; $it.Retry = $false; $it.RetryAny = $false; $it.HandedOver = $false
+      $it.ChainIndex = 0; $it.Chain = $null; $it.Progress = 0; $it.Message = ''; $it.Retry = $false; $it.RetryAny = $false; $it.WingetInstallTried = $false; $it.HandedOver = $false
       $it.Status = 'Wartend'
       $next.Add($k)
     }
