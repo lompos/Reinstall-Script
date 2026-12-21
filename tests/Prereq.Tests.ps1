@@ -315,7 +315,7 @@ Describe 'Initialize-Winget mit vorhandenem winget (braucht Methods.ps1)' {
         Mock Get-WingetVersion { [version]'1.30.320' }
         Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
         $r = Initialize-Winget
-        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--disable-interactivity*' -and $Arguments -like '*--accept-source-agreements*' -and $TimeoutSec -eq 120 } -Scope It
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -eq 'source update --disable-interactivity' -and $TimeoutSec -eq 120 } -Scope It
         $r.Path | Should Be 'C:\fake\winget.exe'
     }
     It 'altes winget (< 1.8): DryRun meldet "würde aktualisieren", behaelt den Pfad' -Skip:(-not $script:HasMethods) {
@@ -372,7 +372,7 @@ Describe 'Initialize-Winget: Fix-Runde 1' {
         $r = Initialize-Winget
         $r.Path | Should Be 'C:\fake\winget.exe'
         $r.Item.Status | Should Be 'Manuell nötig'
-        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -like 'source update*' -and $Arguments -like '*--accept-source-agreements*' } -Scope It
+        Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -eq 'source update --disable-interactivity' } -Scope It
     }
 }
 
