@@ -256,6 +256,107 @@ Describe 'Set-InstalledFromInventory' {
   }
 }
 
+Describe 'Test-RebootPendingItem' {
+  It 'ist $true nur, wenn der Neustart-Schritt Gruende gefunden hat' {
+    $pending = New-PrereqItem -Name 'Neustart' -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: Neustart ausstehend (Windows Update, CBS) – Installationen laufen weiter; bei Fehlern erst neu starten'
+    Test-RebootPendingItem -Item $pending | Should Be $true
+  }
+  It 'ist $false bei "Kein Neustart ausstehend"' {
+    $ok = New-PrereqItem -Name 'Neustart' -Status 'Erfolgreich' -Progress 100 -Message 'Kein Neustart ausstehend'
+    Test-RebootPendingItem -Item $ok | Should Be $false
+  }
+  It 'ist $false, wenn der Schritt selbst eine Exception hatte (Warnung ohne Gruende)' {
+    $threw = New-PrereqItem -Name 'Neustart' -Status 'Manuell nötig' -Progress 100 -Message 'Warnung: unerwarteter Fehler: boom'
+    Test-RebootPendingItem -Item $threw | Should Be $false
+  }
+  It 'ist $false fuer $null' {
+    Test-RebootPendingItem -Item $null | Should Be $false
+  }
+}
+
+# ------------------------------------------------------------------ Konsole: QuickEdit
+
+Describe 'Get-ConsoleModeWithoutQuickEdit' {
+  It 'loescht ENABLE_QUICK_EDIT_MODE (0x40) und setzt ENABLE_EXTENDED_FLAGS (0x80)' {
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]0x1F7) | Should Be ([uint32]0x1B7)   # 0x80 schon gesetzt
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]0x77) | Should Be ([uint32]0xB7)     # 0x40 weg, 0x80 neu
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]0x37) | Should Be ([uint32]0xB7)     # 0x40 nicht gesetzt -> nur 0x80
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]0) | Should Be ([uint32]0x80)
+  }
+  It 'laesst alle anderen Bits unveraendert (auch das hoechste)' {
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]2147483648 + 0x40 + 0x7) | Should Be ([uint32]2147483648 + 0x80 + 0x7)
+  }
+  It 'liefert einen uint32' {
+    (Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]0x1F7)) -is [uint32] | Should Be $true
+  }
+}
+
+Describe 'Disable-ConsoleQuickEdit / Restore-ConsoleQuickEdit' {
+  It 'schaltet QuickEdit aus und merkt sich den alten Modus' {
+    Mock Initialize-ConsoleApi { $true }
+    Mock Get-ConsoleInputMode { [uint32]0x1F7 }
+    Mock Set-ConsoleInputMode { $true }
+    $s = Disable-ConsoleQuickEdit
+    $s.Changed | Should Be $true
+    $s.OldMode | Should Be ([uint32]0x1F7)
+    $s.Error | Should BeNullOrEmpty
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 1 -Exactly -ParameterFilter { $Mode -eq [uint32]0x1B7 }
+  }
+  It 'aendert nichts, wenn QuickEdit schon aus ist' {
+    Mock Initialize-ConsoleApi { $true }
+    Mock Get-ConsoleInputMode { [uint32]0x1B7 }
+    Mock Set-ConsoleInputMode { $true }
+    $s = Disable-ConsoleQuickEdit
+    $s.Changed | Should Be $false
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 0 -Exactly
+  }
+  It 'wirft nie: Add-Type scheitert -> Changed false, Fehlertext gesetzt' {
+    Mock Initialize-ConsoleApi { throw 'kein Compiler' }
+    Mock Set-ConsoleInputMode { $true }
+    $s = $null
+    { $script:s = Disable-ConsoleQuickEdit } | Should Not Throw
+    $script:s.Changed | Should Be $false
+    $script:s.Error | Should Match 'kein Compiler'
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 0 -Exactly
+  }
+  It 'wirft nie: Modus nicht lesbar (keine Konsole)' {
+    Mock Initialize-ConsoleApi { $true }
+    Mock Get-ConsoleInputMode { $null }
+    Mock Set-ConsoleInputMode { $true }
+    $s = Disable-ConsoleQuickEdit
+    $s.Changed | Should Be $false
+    $s.Error | Should Not BeNullOrEmpty
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 0 -Exactly
+  }
+  It 'wirft nie: Modus setzen scheitert' {
+    Mock Initialize-ConsoleApi { $true }
+    Mock Get-ConsoleInputMode { [uint32]0x1F7 }
+    Mock Set-ConsoleInputMode { $false }
+    $s = Disable-ConsoleQuickEdit
+    $s.Changed | Should Be $false
+    $s.Error | Should Not BeNullOrEmpty
+  }
+  It 'wirft nie: Exception beim Lesen/Setzen' {
+    Mock Initialize-ConsoleApi { $true }
+    Mock Get-ConsoleInputMode { throw 'Handle kaputt' }
+    { $script:s2 = Disable-ConsoleQuickEdit } | Should Not Throw
+    $script:s2.Changed | Should Be $false
+    $script:s2.Error | Should Match 'Handle kaputt'
+  }
+  It 'Restore setzt den alten Modus zurueck, nur wenn etwas geaendert wurde' {
+    Mock Set-ConsoleInputMode { $true }
+    Restore-ConsoleQuickEdit -State @{ Changed = $true; OldMode = [uint32]0x1F7; Error = '' }
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 1 -Exactly -ParameterFilter { $Mode -eq [uint32]0x1F7 }
+    Restore-ConsoleQuickEdit -State @{ Changed = $false; OldMode = $null; Error = '' }
+    Restore-ConsoleQuickEdit -State $null
+    Assert-MockCalled Set-ConsoleInputMode -Scope It -Times 1 -Exactly
+  }
+  It 'Restore wirft nie' {
+    Mock Set-ConsoleInputMode { throw 'boom' }
+    { Restore-ConsoleQuickEdit -State @{ Changed = $true; OldMode = [uint32]0x1F7; Error = '' } } | Should Not Throw
+  }
+}
+
 # ------------------------------------------------------------------ Ergebnis
 
 Describe 'Select-FailedPrograms' {
@@ -335,6 +436,28 @@ Describe 'Get-SummaryLines' {
   It 'nennt Manuell nötig mit Grund und Link' {
     $text | Should Match 'Manuell nötig \(1\)'
     $text | Should Match 'NVIDIA App: Keine Installationsmethode verfügbar – https://www\.nvidia\.com/de-de/software/nvidia-app/'
+  }
+  It 'Manuell nötig: Message im Format "Manuell nötig: <url> – Grund: <grund>" erscheint ohne doppelten Grund' {
+    $m = New-TestItems -Lines @('Foo.Bar  # FooBar')
+    $m.Items['foo.bar'].Status = 'Manuell nötig'
+    $m.Items['foo.bar'].Message = 'Manuell nötig: https://example.org/foo – Grund: winget: Exit-Code 5'
+    $m.Items['foo.bar'].Reason = ''
+    $t = (@(Get-SummaryLines -Items @($m.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $true) | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match '- FooBar: winget: Exit-Code 5 – https://example\.org/foo'
+    ([regex]::Matches($t, 'Exit-Code 5')).Count | Should Be 1
+    $t | Should Not Match 'Grund:'
+    $m.Items['foo.bar'].Reason = 'winget: Exit-Code 5'
+    $t2 = (@(Get-SummaryLines -Items @($m.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $true) | ForEach-Object { $_.Text }) -join "`n"
+    ([regex]::Matches($t2, 'Exit-Code 5')).Count | Should Be 1
+    $t2 | Should Match 'https://example\.org/foo'
+  }
+  It 'Manuell nötig: nackter Link in Message (leere Kette) bleibt erhalten' {
+    $m = New-TestItems -Lines @('Foo.Bar  # FooBar')
+    $m.Items['foo.bar'].Status = 'Manuell nötig'
+    $m.Items['foo.bar'].Reason = 'Keine Installationsmethode verfügbar'
+    $m.Items['foo.bar'].Message = 'https://example.org/foo'
+    $t = (@(Get-SummaryLines -Items @($m.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $true) | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match 'FooBar: Keine Installationsmethode verfügbar – https://example\.org/foo'
   }
   It 'nennt Fehlgeschlagen mit Grund' {
     $text | Should Match 'Fehlgeschlagen \(1\)'
@@ -426,6 +549,63 @@ Describe 'Enter-SingleInstance' {
   }
 }
 
+Describe 'Enter-SingleInstance -Info (belegt oder Fehler?)' {
+  It 'freier Mutex: Taken false, kein Fehler' {
+    $name = 'Local\ReinstallScript_Test_' + [guid]::NewGuid().ToString('N')
+    $info = @{}
+    $m = Enter-SingleInstance -Name $name -Info $info
+    $m | Should Not BeNullOrEmpty
+    $info.Taken | Should Be $false
+    $info.Error | Should BeNullOrEmpty
+    Exit-SingleInstance -Mutex $m
+  }
+  It 'von einem anderen Thread gehalten: Taken true' {
+    $name = 'Local\ReinstallScript_Test_' + [guid]::NewGuid().ToString('N')
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($n)
+        $m = New-Object System.Threading.Mutex($false, $n)
+        [void]$m.WaitOne()
+        Start-Sleep -Seconds 4
+        $m.ReleaseMutex(); $m.Dispose()
+      }).AddArgument($name)
+    $h = $ps.BeginInvoke()
+    try {
+      $deadline = [DateTime]::UtcNow.AddSeconds(3)
+      $probe = $null
+      while ([DateTime]::UtcNow -lt $deadline) {
+        $probe = $null
+        if ([System.Threading.Mutex]::TryOpenExisting($name, [ref]$probe)) { $probe.Dispose(); break }
+        Start-Sleep -Milliseconds 50
+      }
+      Start-Sleep -Milliseconds 200
+      $info = @{}
+      Enter-SingleInstance -Name $name -Info $info | Should BeNullOrEmpty
+      $info.Taken | Should Be $true
+    } finally {
+      [void]$ps.EndInvoke($h); $ps.Dispose()
+    }
+  }
+  It 'Mutex nicht anlegbar (Name zu lang): Taken false und der echte Fehlertext' {
+    $info = @{}
+    Enter-SingleInstance -Name ('Local\' + ('x' * 400)) -Info $info | Should BeNullOrEmpty
+    $info.Taken | Should Be $false
+    $info.Error | Should Not BeNullOrEmpty
+  }
+}
+
+Describe 'Get-SingleInstanceFailureText' {
+  It 'belegt -> "läuft bereits"' {
+    Get-SingleInstanceFailureText -Info @{ Taken = $true; Error = '' } | Should Match 'läuft bereits'
+  }
+  It 'nicht anlegbar -> klarer Fehler mit dem Grund, nicht "läuft bereits"' {
+    $t = Get-SingleInstanceFailureText -Info @{ Taken = $false; Error = 'Der Zugriff auf den Pfad wurde verweigert' }
+    $t | Should Match 'Einzelinstanz'
+    $t | Should Match 'Zugriff auf den Pfad wurde verweigert'
+    $t | Should Not Match 'läuft bereits'
+  }
+}
+
 # ------------------------------------------------------------------ Dateien
 
 Describe 'Install.ps1 und Start.bat (Dateien)' {
@@ -477,7 +657,99 @@ Describe 'Start.bat ohne entpackten Ordner' {
   }
 }
 
+Describe 'Start.bat mit -DryRun (keine Erhoehung)' {
+  # Mit -DryRun startet Start.bat Install.ps1 direkt. Hier liegt statt der echten Install.ps1 eine Attrappe daneben,
+  # die nur ihre Argumente ausgibt. Der Zweig ohne -DryRun (Erhoehung) wird nie ausgefuehrt: dort laeuft nur eine
+  # Kopie, in der Admin-Pruefung und alle Startbefehle durch echo ersetzt sind.
+  $src = Join-Path $script:RepoRoot 'Start.bat'
+
+  function New-FakeInstallDir {
+    param([string]$Name, [string]$BatText)
+    $dir = Join-Path $TestDrive $Name
+    New-Item -ItemType Directory -Path (Join-Path $dir 'lib') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dir 'Start.bat'), $BatText, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText((Join-Path $dir 'Install.ps1'), "Write-Output ('FAKE-INSTALL: ' + (`$args -join '|'))`r`nexit 7`r`n", (New-Object Text.UTF8Encoding $true))
+    return $dir
+  }
+  function Invoke-StartBat {
+    param([string]$Dir, [string]$Arguments)
+    return (Invoke-TestProcess -FilePath "$env:windir\System32\cmd.exe" -Arguments ('/c ""{0}" {1}"' -f (Join-Path $Dir 'Start.bat'), $Arguments) -TimeoutSec 60 -WorkingDirectory $TestDrive)
+  }
+
+  It 'startet Install.ps1 direkt (ohne Erhoehung) und reicht die Argumente samt Exit-Code durch' {
+    $dir = New-FakeInstallDir -Name 'dry a' -BatText ([IO.File]::ReadAllText($src))
+    $r = Invoke-StartBat -Dir $dir -Arguments '-DryRun'
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'FAKE-INSTALL: -DryRun'
+    $r.ExitCode | Should Be 7
+  }
+  It 'erkennt -DryRun ohne Beachtung von Gross/Klein und zwischen anderen Argumenten' {
+    $dir = New-FakeInstallDir -Name 'dry b' -BatText ([IO.File]::ReadAllText($src))
+    $r = Invoke-StartBat -Dir $dir -Arguments '-ListFile "meine liste.txt" -DRYRUN -SkipPrereq'
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'FAKE-INSTALL: -ListFile\|meine liste\.txt\|-DRYRUN\|-SkipPrereq'
+    $r.ExitCode | Should Be 7
+    $r2 = Invoke-StartBat -Dir $dir -Arguments '-dryrun'
+    $r2.Output | Should Match 'FAKE-INSTALL: -dryrun'
+  }
+
+  # Kopie ohne jede Wirkung: net session/fltmc scheitern immer ("nicht Administrator"), der Neustart als Admin und
+  # der Start von Install.ps1 werden nur ausgegeben.
+  $text = [IO.File]::ReadAllText($src)
+  $lines = @($text -split "`r`n")
+  $instr = New-Object System.Collections.ArrayList
+  $replaced = @{ net = 0; flt = 0; elevate = 0; run = 0 }
+  foreach ($l in $lines) {
+    if ($l -match '^net session ') { [void]$instr.Add('cmd /c exit 1'); $replaced.net++ }
+    elseif ($l -match '^fltmc ') { [void]$instr.Add('cmd /c exit 1'); $replaced.flt++ }
+    elseif ($l -match '^powershell\.exe .*RunAs') { [void]$instr.Add('echo ELEVATE& cmd /c exit 0'); $replaced.elevate++ }
+    elseif ($l -match '^powershell\.exe .*-File "%~dp0Install\.ps1"') { [void]$instr.Add('echo RUN %*'); $replaced.run++ }
+    else { [void]$instr.Add($l) }
+  }
+  $instrText = $instr -join "`r`n"
+  $instrSafe = ($replaced.net -eq 1 -and $replaced.flt -eq 1 -and $replaced.elevate -eq 1 -and $replaced.run -eq 1 -and $instrText -notmatch 'RunAs' -and $instrText -notmatch '(?im)^powershell')
+
+  It 'Sicherheitsnetz: die Test-Kopie enthaelt keinen echten Start mehr' {
+    $instrSafe | Should Be $true
+  }
+  It 'ohne -DryRun bleibt es beim Neustart als Administrator (nur ausgegeben)' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'instr a' -BatText $instrText
+    $r = Invoke-StartBat -Dir $dir -Arguments '-ListFile liste.txt -SkipPrereq'
+    $r.Output | Should Match 'ELEVATE'
+    $r.Output | Should Not Match 'RUN '
+  }
+  It '"dryrun" in einem Dateinamen oder Pfad zaehlt nicht als Schalter' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'instr b' -BatText $instrText
+    $r = Invoke-StartBat -Dir $dir -Arguments '-ListFile "dryrun und -DryRun.txt" -Retries 1'
+    $r.Output | Should Match 'ELEVATE'
+    $r.Output | Should Not Match 'RUN '
+  }
+  It 'mit -DryRun wird in der Test-Kopie direkt gestartet, ohne ELEVATE' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'instr c' -BatText $instrText
+    $r = Invoke-StartBat -Dir $dir -Arguments '-SkipPrereq -DryRun'
+    $r.Output | Should Match 'RUN -SkipPrereq -DryRun'
+    $r.Output | Should Not Match 'ELEVATE'
+  }
+  It 'ohne Argumente: Neustart als Administrator (leeres %* bricht die Schleife nicht)' {
+    if (-not $instrSafe) { throw 'Test-Kopie nicht sicher - nicht ausgefuehrt' }
+    $dir = New-FakeInstallDir -Name 'instr d' -BatText $instrText
+    $r = Invoke-StartBat -Dir $dir -Arguments ''
+    $r.Output | Should Match 'ELEVATE'
+    $r.Output | Should Not Match 'unerwartet|unexpected'
+  }
+}
+
 # ------------------------------------------------------------------ Ende zu Ende (DryRun, nichts wird veraendert)
+
+# Ein echter, noch laufender Lauf haelt den globalen Mutex - dann lassen sich Install.ps1-Laeufe nicht pruefen
+# (Ergebnis: uebersprungen/inconclusive statt rot).
+$script:MutexProbe = Enter-SingleInstance -Name $Script:InstallMutexName
+$script:MutexTaken = ($null -eq $script:MutexProbe)
+if ($null -ne $script:MutexProbe) { Exit-SingleInstance -Mutex $script:MutexProbe }
+$script:MutexMsg = 'Der globale Mutex Global\ReinstallScript_Install ist belegt (ein echter Install.ps1-Lauf ist noch offen) - Ende-zu-Ende-Test uebersprungen.'
 
 Describe 'Install.ps1 -DryRun (Ende zu Ende mit Fake-Inventar)' {
   # Kopie in einen Ordner mit Leerzeichen; zz_Fake.ps1 ersetzt Werkzeugsuche und Inventar (kein winget export).
@@ -500,23 +772,30 @@ function Test-InstallerBusy { return $null }
   [IO.File]::WriteAllText((Join-Path $root 'test liste.txt'), $listText, (New-Object Text.UTF8Encoding $false))
   $script_ = Join-Path $root 'Install.ps1'
 
-  $r = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq -ListFile "test liste.txt" -MaxParallel 99 -Retries 9' -f $script_) -TimeoutSec 180
+  $r = $null
+  if (-not $script:MutexTaken) {
+    $r = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq -ListFile "test liste.txt" -MaxParallel 99 -Retries 9' -f $script_) -TimeoutSec 180
+  }
 
   It 'endet ohne Haengen mit Exit-Code 0' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $r.TimedOut | Should Be $false
     $r.ExitCode | Should Be 0
   }
   It 'zeigt bereits installierte und geplante Programme in der Zusammenfassung' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $r.Output | Should Match 'Bereits installiert \(1\): 7-Zip'
     $r.Output | Should Match 'Geplant \(DryRun\) \(2\)'
     $r.Output | Should Match 'Foo\.DoesNotExist'
     $r.Output | Should Match 'Nur Ein Name'
   }
   It 'schreibt das Log in den Script-Ordner und keine Fehlerliste' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     @(Get-ChildItem -LiteralPath (Join-Path $root 'logs') -Filter 'Install_*.log').Count | Should Be 1
     Test-Path -LiteralPath (Join-Path $root 'Programme_fehlgeschlagen.txt') | Should Be $false
   }
   It 'begrenzt MaxParallel und Retries und protokolliert die Parameter' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $log = Get-ChildItem -LiteralPath (Join-Path $root 'logs') -Filter 'Install_*.log' | Select-Object -First 1
     $t = [IO.File]::ReadAllText($log.FullName)
     $t | Should Match 'MaxParallel=10'
@@ -524,13 +803,64 @@ function Test-InstallerBusy { return $null }
     $t | Should Match 'DryRun=True'
   }
   It 'veraendert die Liste nicht' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     [IO.File]::ReadAllText((Join-Path $root 'test liste.txt')) | Should Be $listText
   }
 
   It 'meldet eine fehlende Liste klar und endet mit 1' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $r2 = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq -ListFile "gibt es nicht.txt"' -f $script_) -TimeoutSec 120
     $r2.TimedOut | Should Be $false
     $r2.ExitCode | Should Be 1
     $r2.Output | Should Match 'nicht gefunden'
+  }
+}
+
+Describe 'Install.ps1 -DryRun: kritisches Item in Phase 0 stoppt den Lauf' {
+  # zz_Fake.ps1 meldet "Speicherplatz" als kritisch gescheitert. Erwartung: Exit-Code 1, Grund in der Zusammenfassung,
+  # kein Inventar, kein Programm-Batch (die Fake-Funktionen dafuer schreiben eine Markerdatei, wenn sie laufen).
+  $root = Join-Path $TestDrive 'Kritisch Test\Reinstall Script'
+  New-Item -ItemType Directory -Path (Join-Path $root 'lib') -Force | Out-Null
+  Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Install.ps1') -Destination $root
+  Copy-Item -Path (Join-Path $script:LibDir '*.ps1') -Destination (Join-Path $root 'lib')
+  $marker = Join-Path $root 'MARKER_inventar.txt'
+  $fake = @'
+function Find-WorkingWinget { return $null }
+function Test-FreeSpace {
+  New-PrereqItem -Name 'Speicherplatz' -Status 'Fehlgeschlagen' -Critical $true -Progress 100 -Message 'Nur 1 GB frei (Test)'
+}
+function Get-InstalledInventory {
+  param($WingetPath, $ChocoPath, $ToolTimeoutSec)
+  [IO.File]::WriteAllText('__MARKER__', 'inventar gelesen')
+  return $null
+}
+function Invoke-Run { param($State, $Keys, $MaxParallel, $Retries, $Render) [IO.File]::WriteAllText('__MARKER__', 'batch gestartet') }
+function Test-InstallerBusy { return $null }
+'@
+  $fake = $fake.Replace('__MARKER__', $marker)
+  [IO.File]::WriteAllText((Join-Path $root 'lib\zz_Fake.ps1'), $fake, (New-Object Text.UTF8Encoding $true))
+  [IO.File]::WriteAllText((Join-Path $root 'liste.txt'), "7zip.7zip   # 7-Zip`r`nFoo.DoesNotExist`r`n", (New-Object Text.UTF8Encoding $false))
+  $script_ = Join-Path $root 'Install.ps1'
+  $r = $null
+  if (-not $script:MutexTaken) {
+    $r = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -ListFile liste.txt' -f $script_) -TimeoutSec 180
+  }
+
+  It 'endet mit Exit-Code 1 ohne Haengen' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Be 1
+  }
+  It 'nennt den Grund und was zu tun ist' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r.Output | Should Match 'Abbruch: Speicherplatz: Nur 1 GB frei'
+    $r.Output | Should Match 'Bitte die Ursache beheben'
+  }
+  It 'liest kein Inventar und startet keinen Programm-Batch' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    Test-Path -LiteralPath $marker | Should Be $false
+    $r.Output | Should Not Match 'Geplant \(DryRun\)'
+    $r.Output | Should Not Match 'Inventar'
+    Test-Path -LiteralPath (Join-Path $root 'Programme_fehlgeschlagen.txt') | Should Be $false
   }
 }

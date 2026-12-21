@@ -34,6 +34,8 @@ param(
 $Script:InstallMutexName = 'Global\ReinstallScript_Install'
 $Script:InstallLibNames = @('Common.ps1', 'ProgramList.ps1', 'Ui.ps1', 'Detect.ps1', 'Methods.ps1', 'Prereq.ps1', 'Engine.ps1')
 $Script:InstallCtx = $null   # Anzeige-Kontext (PrereqRows, Plain, DryRun, Phase, StartTime, Laufzeiten-Zeile)
+$Script:InstallQuickEdit = $null   # Ergebnis von Disable-ConsoleQuickEdit (Restore im finally von Invoke-InstallMain)
+$Script:ConsoleApiLoaded = $false
 
 # ================================================================ Reine Hilfsfunktionen (getestet)
 
@@ -276,7 +278,14 @@ function Get-SummaryLines {
       foreach ($it in $manual) {
         $reason = [string]$it.Reason
         $url = [string]$it.ManualUrl
-        if (-not $url -and [string]$it.Message -and [string]$it.Message -ne $reason) { $url = [string]$it.Message }
+        if (-not $url -and [string]$it.Message -and [string]$it.Message -ne $reason) {
+          $msg = [string]$it.Message
+          if ($msg -match '^Manuell nötig:\s*(.+?)\s+–\s+Grund:\s*(.*)$') {
+            # Form "Manuell nötig: <url> – Grund: <grund>" (Set-EngineItemFailed): Link und Grund getrennt verwenden
+            $url = $Matches[1]
+            if (-not $reason) { $reason = $Matches[2] }
+          } else { $url = $msg }
+        }
         $parts = @(@($reason, $url) | Where-Object { $_ })
         $t = '  - ' + [string]$it.Name
         if ($parts.Count -gt 0) { $t += ': ' + ($parts -join ' – ') }
@@ -316,21 +325,57 @@ function Get-InstallExitCode {
   return 0
 }
 
+function Get-InstallErrorText {
+  # Eigentliche Fehlermeldung einer Exception (ohne die PowerShell-Huelle "Ausnahme beim Aufrufen von ...")
+  param($Exception)
+  $e = $Exception
+  while ($null -ne $e -and $null -ne $e.InnerException -and
+    ($e -is [System.Management.Automation.MethodInvocationException] -or $e -is [System.Reflection.TargetInvocationException])) { $e = $e.InnerException }
+  if ($null -eq $e) { return 'Unbekannter Fehler' }
+  return ('{0}: {1}' -f $e.GetType().Name, $e.Message)
+}
+
 function Enter-SingleInstance {
   <# Named Mutex belegen. Rueckgabe: Mutex (gehoert diesem Thread) oder $null, wenn eine andere Instanz ihn haelt
-     bzw. er nicht zugreifbar ist (z. B. von einer erhoehten Instanz angelegt). Verlassener Mutex = frei. #>
-  param([Parameter(Mandatory)][string]$Name)
+     bzw. er nicht zugreifbar ist (z. B. von einer erhoehten Instanz angelegt). Verlassener Mutex = frei.
+     -Info (Hashtable, optional) bekommt bei $null den Grund: Taken = $true (belegt bzw. fremd angelegt) oder $false
+     (Mutex nicht anlegbar/abfragbar), Error = Text der echten Exception. #>
+  param([Parameter(Mandatory)][string]$Name, [hashtable]$Info)
+  if ($null -ne $Info) { $Info.Taken = $false; $Info.Error = '' }
   $m = $null
-  try { $m = New-Object System.Threading.Mutex($false, $Name) } catch { return $null }
+  try { $m = New-Object System.Threading.Mutex($false, $Name) } catch {
+    if ($null -ne $Info) {
+      $Info.Error = Get-InstallErrorText $_.Exception
+      # Mutex existiert, ist fuer uns aber nicht zugreifbar (z. B. von einer erhoehten Instanz angelegt) -> belegt
+      $ex = $_.Exception
+      while ($null -ne $ex -and -not ($ex -is [UnauthorizedAccessException])) { $ex = $ex.InnerException }
+      $Info.Taken = ($null -ne $ex)
+    }
+    return $null
+  }
   $got = $false
-  try { $got = $m.WaitOne(0) } catch {
+  try {
+    $got = $m.WaitOne(0)
+    if (-not $got -and $null -ne $Info) { $Info.Taken = $true }
+  } catch {
     $e = $_.Exception
     while ($null -ne $e -and -not ($e -is [System.Threading.AbandonedMutexException])) { $e = $e.InnerException }
     $got = ($null -ne $e)
+    if (-not $got -and $null -ne $Info) { $Info.Error = Get-InstallErrorText $_.Exception }
   }
   if ($got) { return $m }
   try { $m.Dispose() } catch { }
   return $null
+}
+
+function Get-SingleInstanceFailureText {
+  # Meldung, wenn Enter-SingleInstance $null lieferte: "laeuft bereits" nur, wenn der Mutex wirklich belegt ist
+  param([hashtable]$Info)
+  if ($null -ne $Info -and [bool]$Info.Taken) { return 'Das Script läuft bereits (in einem anderen Fenster). Bitte warten, bis es fertig ist.' }
+  $err = ''
+  if ($null -ne $Info) { $err = [string]$Info.Error }
+  if (-not $err) { $err = 'unbekannter Fehler' }
+  return ('Die Einzelinstanz-Prüfung (Mutex) ist fehlgeschlagen, das Script startet deshalb nicht: ' + $err)
 }
 
 function Exit-SingleInstance {
@@ -343,6 +388,80 @@ function Exit-SingleInstance {
 function Test-InteractiveConsole {
   # Nur mit echter, nicht umgeleiteter Konsole auf eine Taste warten (automatische Laeufe duerfen nie haengen)
   try { return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) } catch { return $false }
+}
+
+function Test-RebootPendingItem {
+  # $true nur, wenn der Neustart-Schritt tatsaechlich ausstehende Neustart-Gruende gefunden hat (nicht, wenn er eine
+  # Exception hatte oder uebersprungen wurde)
+  param($Item)
+  if ($null -eq $Item) { return $false }
+  return ([string]$Item.Status -ne 'Erfolgreich' -and [string]$Item.Message -like '*Neustart ausstehend*')
+}
+
+# ================================================================== Konsole: QuickEdit aus
+
+function Get-ConsoleModeWithoutQuickEdit {
+  # Neuer Eingabe-Konsolenmodus: ENABLE_QUICK_EDIT_MODE (0x40) loeschen, ENABLE_EXTENDED_FLAGS (0x80) setzen
+  # (ohne 0x80 wirkt das Loeschen von 0x40 nicht). Alle anderen Bits bleiben.
+  param([Parameter(Mandatory)][uint32]$Mode)
+  $m = [int64]$Mode
+  $m = ($m -band (-bnot [int64]0x40)) -bor [int64]0x80
+  return [uint32]$m
+}
+
+function Initialize-ConsoleApi {
+  # Kernel32-Funktionen fuer den Konsolenmodus bereitstellen (Add-Type, einmal je Prozess). Wirft bei Fehlern.
+  if ($Script:ConsoleApiLoaded) { return $true }
+  if (-not ('ReinstallScript.ConsoleApi' -as [type])) {
+    $def = @(
+      '[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);',
+      '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);',
+      '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);'
+    ) -join "`n"
+    Add-Type -Namespace 'ReinstallScript' -Name 'ConsoleApi' -MemberDefinition $def -ErrorAction Stop
+  }
+  $Script:ConsoleApiLoaded = $true
+  return $true
+}
+
+function Get-ConsoleInputMode {
+  # Aktueller Modus des Standard-Eingabepuffers oder $null (keine Konsole)
+  $h = [ReinstallScript.ConsoleApi]::GetStdHandle(-10)   # STD_INPUT_HANDLE
+  if ($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)) { return $null }
+  [uint32]$mode = 0
+  if (-not [ReinstallScript.ConsoleApi]::GetConsoleMode($h, [ref]$mode)) { return $null }
+  return $mode
+}
+
+function Set-ConsoleInputMode {
+  param([Parameter(Mandatory)][uint32]$Mode)
+  $h = [ReinstallScript.ConsoleApi]::GetStdHandle(-10)
+  if ($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)) { return $false }
+  return [bool][ReinstallScript.ConsoleApi]::SetConsoleMode($h, $Mode)
+}
+
+function Disable-ConsoleQuickEdit {
+  <# QuickEdit abschalten: Markieren per Maus haelt in conhost die Konsolenausgabe an (der Lauf friert dann ein).
+     Rueckgabe: @{ Changed; OldMode; NewMode; Error }. Wirft nie. #>
+  $r = @{ Changed = $false; OldMode = $null; NewMode = $null; Error = '' }
+  try {
+    [void](Initialize-ConsoleApi)
+    $old = Get-ConsoleInputMode
+    if ($null -eq $old) { $r.Error = 'Konsolenmodus nicht lesbar (keine Konsole?)'; return $r }
+    $new = Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]$old)
+    if ([uint32]$new -eq [uint32]$old) { return $r }   # QuickEdit ist schon aus
+    if (Set-ConsoleInputMode -Mode ([uint32]$new)) { $r.Changed = $true; $r.OldMode = [uint32]$old; $r.NewMode = [uint32]$new }
+    else { $r.Error = 'SetConsoleMode ist fehlgeschlagen' }
+  } catch { $r.Error = [string]$_.Exception.Message }
+  return $r
+}
+
+function Restore-ConsoleQuickEdit {
+  # Urspruenglichen Konsolenmodus wiederherstellen (nur wenn Disable-ConsoleQuickEdit ihn geaendert hat). Wirft nie.
+  param($State)
+  try {
+    if ($null -ne $State -and [bool]$State.Changed -and $null -ne $State.OldMode) { [void](Set-ConsoleInputMode -Mode ([uint32]$State.OldMode)) }
+  } catch { }
 }
 
 function Test-InstallIsAdmin {
@@ -504,7 +623,7 @@ function Invoke-Phase0 {
   $it = Invoke-PrereqStep -State $State -Name 'Systemzeit' -Action { Sync-SystemTime -DryRun:$DryRun }
   if (Test-StopAfterPrereq $it $State $res) { return $res }
   $it = Invoke-PrereqStep -State $State -Name 'Neustart' -Action { Test-PendingReboot }
-  $res.RebootPending = ([string]$it.Status -ne 'Erfolgreich')
+  $res.RebootPending = (Test-RebootPendingItem -Item $it)
   if (Test-StopAfterPrereq $it $State $res) { return $res }
 
   $it = Invoke-PrereqStep -State $State -Name 'winget' -Action {
@@ -663,6 +782,18 @@ function Invoke-InstallRun {
     StartTime = (Get-Date); RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
   }
 
+  # QuickEdit aus (Markieren im Fenster friert sonst die Ausgabe ein); wiederhergestellt wird im finally von Invoke-InstallMain
+  $Script:InstallQuickEdit = $null
+  try {
+    if (-not [Console]::IsInputRedirected) {
+      $qe = Disable-ConsoleQuickEdit
+      $Script:InstallQuickEdit = $qe
+      if ($qe.Changed) { Write-Log -Message ('Konsole: QuickEdit abgeschaltet (Modus 0x{0:X} -> 0x{1:X})' -f $qe.OldMode, $qe.NewMode) }
+      elseif ($qe.Error) { Write-Log -Level Warn -Message ('Konsole: QuickEdit nicht abgeschaltet: ' + $qe.Error) }
+      else { Write-Log -Message 'Konsole: QuickEdit war schon aus' }
+    }
+  } catch { try { Write-Log -Level Warn -Message ('Konsole: QuickEdit: ' + $_.Exception.Message) } catch { } }
+
   $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false
   $screenOn = $false; $ctrlCSet = $false; $prevCtrlC = $false
   try {
@@ -754,20 +885,36 @@ function Invoke-InstallMain {
     }
     if (-not $DryRun) { Unblock-ScriptFiles -Root $ScriptDir }
 
-    $mutex = Enter-SingleInstance -Name $Script:InstallMutexName
+    # Alle lib\*.ps1 in Namensreihenfolge - genau wie die Runspaces der Engine (vor dem Mutex, damit ein Fehler beim
+    # Anlegen des Mutex ins Log geschrieben werden kann)
+    foreach ($lib in @(Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' -File | Sort-Object Name)) { . $lib.FullName }
+
+    $mutexInfo = @{}
+    $mutex = Enter-SingleInstance -Name $Script:InstallMutexName -Info $mutexInfo
     if ($null -eq $mutex) {
-      Write-Host 'Das Script läuft bereits (in einem anderen Fenster). Bitte warten, bis es fertig ist.' -ForegroundColor Yellow
+      $text = Get-SingleInstanceFailureText -Info $mutexInfo
+      if (-not [bool]$mutexInfo.Taken) {
+        # kein "laeuft bereits": die echte Ursache ins Log
+        try {
+          $lp = Initialize-Log -Directory (Join-Path $ScriptDir 'logs')
+          Write-Log -Level Error -Message ('Einzelinstanz-Mutex {0}: {1}' -f $Script:InstallMutexName, $mutexInfo.Error)
+          $text += ' (Log: ' + $lp + ')'
+        } catch { }
+        Write-Host $text -ForegroundColor Red
+      } else {
+        Write-Host $text -ForegroundColor Yellow
+      }
       Wait-InstallKey
       return 1
     }
     $code = 1
     try {
-      # Alle lib\*.ps1 in Namensreihenfolge - genau wie die Runspaces der Engine
-      foreach ($lib in @(Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' -File | Sort-Object Name)) { . $lib.FullName }
       $code = @(Invoke-InstallRun -ScriptDir $ScriptDir -ListPath $listPath -MaxParallel $MaxParallel -Retries $Retries `
           -DryRun $DryRun -SkipPrereq $SkipPrereq -IsAdmin $isAdmin)[-1]
     } finally {
-      # vor der Tastenabfrage freigeben: ein offenes Fenster am Ende blockiert keinen neuen Lauf
+      # Konsolenmodus (QuickEdit) zurueck und Mutex frei, bevor auf eine Taste gewartet wird: ein offenes Fenster am
+      # Ende blockiert keinen neuen Lauf
+      Restore-ConsoleQuickEdit -State $Script:InstallQuickEdit
       Exit-SingleInstance -Mutex $mutex
     }
     Wait-InstallKey
