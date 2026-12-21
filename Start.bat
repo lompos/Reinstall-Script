@@ -9,6 +9,11 @@ rem Direkt aus der ZIP heraus gestartet? Dann fehlen Install.ps1 bzw. lib\ neben
 if not exist "%~dp0Install.ps1" goto notextracted
 if not exist "%~dp0lib\" goto notextracted
 
+rem Mit -DryRun (Gross/Klein egal) wird nichts am System geaendert: keine Administratorrechte noetig, direkt starten.
+set "RS_DRY="
+for %%A in (%*) do if /i "%%~A"=="-DryRun" set "RS_DRY=1"
+if defined RS_DRY goto run
+
 rem Schon Administrator? (net session braucht den Serverdienst, fltmc nicht - eines von beiden genuegt)
 net session >nul 2>&1
 if not errorlevel 1 goto run
