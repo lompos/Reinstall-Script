@@ -244,6 +244,23 @@ function Set-InstallOutcome {
 
 # ---------------------------------------------------------------- Download-Worker (im Pool)
 
+function Test-WingetPackageListed {
+  <# Nur lesende Einzelpruefung vor der Methoden-Kette: 'winget list --id <ID> --exact' (Timeout 60 s). Die Engine laedt
+     mit 'winget download' und startet den Installer selbst - winget's eigene "schon installiert"-Pruefung faellt also
+     weg; fehlt das Programm im Inventar (z. B. VALORANT), wuerde sonst der Installer erneut laufen.
+     $true nur bei Exit 0 UND der ID in der Ausgabe; Timeout, Fehler, nicht gefunden -> $false. Wirft nie. #>
+  param([AllowNull()][AllowEmptyString()][string]$WingetPath, [AllowNull()][AllowEmptyString()][string]$PackageId, [int]$TimeoutSec = 60)
+  try {
+    if ([string]::IsNullOrWhiteSpace($WingetPath) -or [string]::IsNullOrWhiteSpace($PackageId)) { return $false }
+    $id = $PackageId.Trim()
+    if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9._+\-]*$') { return $false }   # kein Leerraum/Anfuehrungszeichen in der Befehlszeile
+    $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments ('list --id {0} --exact --accept-source-agreements --disable-interactivity' -f $id) -TimeoutSec $TimeoutSec
+    if ($null -eq $r -or [bool]$r.TimedOut) { return $false }
+    if ($null -eq $r.ExitCode -or [int]$r.ExitCode -ne 0) { return $false }
+    return ([string]$r.Output -match ('(?i)(?<![\w.+\-])' + [regex]::Escape($id) + '(?![\w.+\-])'))
+  } catch { return $false }
+}
+
 function Invoke-ProgramWorker {
   <# Pruefe -> Methoden-Kette (leer -> Manuell nötig mit Link) -> DryRun: 'Geplant (DryRun)' -> sonst je Methode ab
      ChainIndex laden; Erfolg -> Job in die Warteschlange (Status bleibt 'Lädt herunter' mit 100 %, bis der
@@ -276,6 +293,21 @@ function Invoke-ProgramWorker {
     }
     $idx = [int]$item.ChainIndex
     if ($idx -lt 0 -or $idx -ge $chain.Count) { $idx = 0; $item.ChainIndex = 0 }
+
+    # Nicht im Inventar, aber winget in der Kette: einzeln nachsehen (nur lesend, auch im DryRun), bevor irgendein
+    # Installer laeuft. Nur beim ersten Schritt der Kette (nach einem Methodenwechsel ist die Frage schon beantwortet).
+    $wingetId = ([string]$prog.WingetId).Trim()
+    if ($idx -eq 0 -and $wingetId -and ($chain -contains 'winget') -and [string]$State.Tools.Winget -and -not $State.Cancel) {
+      $listTimeout = [int](Get-EngineOption -State $State -Name 'WingetListTimeoutSec' -Default 60)
+      if (Test-WingetPackageListed -WingetPath ([string]$State.Tools.Winget) -PackageId $wingetId -TimeoutSec $listTimeout) {
+        $item.Progress = 100; $item.Method = ''; $item.Reason = ''; $item.Retry = $false
+        $item.Message = 'erkannt über winget list'
+        $item.Status = 'Bereits installiert'
+        Write-Log -Message ('{0}: bereits installiert (erkannt über winget list)' -f $Key)
+        return
+      }
+      if ($State.Cancel) { return }
+    }
 
     if ([bool]$State.Options.DryRun) {
       $item.Method = $chain[$idx]

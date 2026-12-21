@@ -513,6 +513,175 @@ Describe 'Invoke-ProgramWorker' {
   }
 }
 
+# ================================================================== winget list vor der Methoden-Kette
+
+Describe 'Test-WingetPackageListed' {
+  function New-FakeWingetCmd {
+    param([string]$Body)
+    $f = Join-Path $TestDrive ('winget_' + [guid]::NewGuid().ToString('N') + '.cmd')
+    Set-Content -LiteralPath $f -Value ("@echo off`r`n" + $Body) -Encoding Ascii
+    return $f
+  }
+  $header = 'echo Name   ID       Version^& echo -----------------------'
+
+  Context 'mit gemocktem Prozessaufruf' {
+  It 'ruft winget list mit --id, --exact und den Nicht-interaktiv-Optionen auf (Timeout 60 s)' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = 'Git  Git.Git  2.50' } }
+    Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId 'Git.Git' | Should Be $true
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly -ParameterFilter {
+      $FilePath -eq 'C:\w\winget.exe' -and $Arguments -eq 'list --id Git.Git --exact --accept-source-agreements --disable-interactivity' -and $TimeoutSec -eq 60
+    }
+  }
+  }
+  Context 'mit Fake-winget (echter Prozess)' {
+  It 'Exit 0 und ID in der Ausgabe -> $true (echtes Fake-winget)' {
+    $f = New-FakeWingetCmd -Body ($header + "`r`necho Git              Git.Git      2.50.0`r`nexit /b 0")
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Git.Git' -TimeoutSec 30 | Should Be $true
+  }
+  It 'Exit ungleich 0 (nicht gefunden) -> $false' {
+    $f = New-FakeWingetCmd -Body ("echo Git.Git`r`nexit /b 1")
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Git.Git' -TimeoutSec 30 | Should Be $false
+  }
+  It 'Exit 0, aber ID nicht in der Ausgabe -> $false' {
+    $f = New-FakeWingetCmd -Body ("echo Es wurde kein installiertes Paket gefunden.`r`nexit /b 0")
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Foo.DoesNotExist' -TimeoutSec 30 | Should Be $false
+  }
+  It 'ein laengerer Name, der die ID nur enthaelt, zaehlt nicht' {
+    $f = New-FakeWingetCmd -Body ("echo Foo   Foo.Bar.Baz   1.0`r`nexit /b 0")
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Foo.Bar' -TimeoutSec 30 | Should Be $false
+  }
+  It 'Gross/Klein egal' {
+    $f = New-FakeWingetCmd -Body ("echo Git   git.git   1.0`r`nexit /b 0")
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Git.Git' -TimeoutSec 30 | Should Be $true
+  }
+  It 'Timeout -> $false und kein Haengen' {
+    $f = New-FakeWingetCmd -Body ("ping -n 30 127.0.0.1 >nul")
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Test-WingetPackageListed -WingetPath $f -PackageId 'Git.Git' -TimeoutSec 2 | Should Be $false
+    $sw.Elapsed.TotalSeconds | Should BeLessThan 25
+  }
+  It 'nicht startbares winget -> $false (wirft nie)' {
+    Test-WingetPackageListed -WingetPath 'C:\gibt\es\nicht\winget.exe' -PackageId 'Git.Git' | Should Be $false
+  }
+  }
+  Context 'mit gemocktem Prozessaufruf (Fehlerfaelle)' {
+  It 'Exception im Prozessaufruf -> $false' {
+    Mock Invoke-ProcessWithTimeout { throw 'boom' }
+    Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId 'Git.Git' | Should Be $false
+  }
+  It 'leerer Pfad, leere oder unzulaessige ID -> $false ohne Aufruf' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    Test-WingetPackageListed -WingetPath '' -PackageId 'Git.Git' | Should Be $false
+    Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId '' | Should Be $false
+    Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId 'Foo Bar' | Should Be $false
+    Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId 'a"b' | Should Be $false
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+  }
+  }
+}
+
+Describe 'Invoke-ProgramWorker: winget list vor der Methoden-Kette' {
+  Mock Test-InstallerBusy { $null }
+  Mock Write-Log { }
+  $wgChoco = @{ Winget = 'C:\fake\winget.exe'; WingetCanDownload = $true; Choco = $null; ChocoInstallable = $true }
+  $okJob = { @{ Ok = $true; Job = @{ Key = [string]$Program.Key; Method = $Method; Kind = 'local'; FilePath = 'C:\fake\setup.exe'; Arguments = '/S'; SuccessCodes = [int[]]@(0); AsLimitedUser = $false; PackageId = '' }; Reason = ''; Retry = $false } }
+  $listed = { @{ ExitCode = 0; TimedOut = $false; Output = "Name   ID        Version`r`nFoo    Foo.Bar   1.0" } }
+  $notListed = { @{ ExitCode = -1978335212; TimedOut = $false; Output = 'Es wurde kein installiertes Paket gefunden.' } }
+
+  It 'gelistet -> Bereits installiert, kein Download, Log "erkannt über winget list"' {
+    Mock Invoke-ProcessWithTimeout $listed
+    Mock Invoke-MethodDownload { throw 'darf nicht laufen' }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $i = $s.Items['foo.bar']
+    $i.Status | Should Be 'Bereits installiert'
+    $i.Progress | Should Be 100
+    $i.Message | Should Match 'winget list'
+    Assert-MockCalled Invoke-MethodDownload -Scope It -Times 0 -Exactly
+    $s.InstallQueue.Count | Should Be 0
+    Assert-MockCalled Write-Log -Scope It -ParameterFilter { $Message -like '*erkannt über winget list*' }
+  }
+  It 'nicht gelistet -> normale Kette (Download)' {
+    Mock Invoke-ProcessWithTimeout $notListed
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Status | Should Be 'Lädt herunter'
+    $s.InstallQueue.Count | Should Be 1
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly -ParameterFilter { $Arguments -like 'list --id Foo.Bar --exact*' }
+  }
+  It 'Timeout oder Fehler der Pruefung -> normale Kette' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = $null; TimedOut = $true; Output = '' } }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Status | Should Be 'Lädt herunter'
+  }
+  It 'Exception der Pruefung -> normale Kette' {
+    Mock Invoke-ProcessWithTimeout { throw 'boom' }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Status | Should Be 'Lädt herunter'
+  }
+  It 'DryRun: gelistet -> Bereits installiert (die Pruefung ist nur lesend)' {
+    Mock Invoke-ProcessWithTimeout $listed
+    Mock Invoke-MethodDownload { throw 'darf im DryRun nicht laufen' }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Status | Should Be 'Bereits installiert'
+  }
+  It 'DryRun: nicht gelistet -> Geplant (DryRun)' {
+    Mock Invoke-ProcessWithTimeout $notListed
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Status | Should Be 'Geplant (DryRun)'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly
+  }
+  It 'Kette ohne winget -> keine Pruefung' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    $s.Items['foo.bar'].Chain = [string[]]@('choco')
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+    $s.Items['foo.bar'].Status | Should Be 'Lädt herunter'
+  }
+  It 'Programm ohne winget-ID -> keine Pruefung' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Nur Ein Name') -Tools $wgChoco
+    $s.Items['nur ein name'].Chain = [string[]]@('winget')
+    Invoke-ProgramWorker -State $s -Key 'nur ein name'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+  }
+  It 'ohne winget-Pfad in den Werkzeugen -> keine Pruefung' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools @{ Winget = $null; WingetCanDownload = $false; Choco = $null; ChocoInstallable = $true }
+    $s.Items['foo.bar'].Chain = [string[]]@('winget')
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+  }
+  It 'mitten in der Kette (ChainIndex > 0) -> keine erneute Pruefung' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    Mock Invoke-MethodDownload $okJob
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    $s.Items['foo.bar'].Chain = [string[]]@('winget', 'choco')
+    $s.Items['foo.bar'].ChainIndex = 1
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+    $s.Items['foo.bar'].Method | Should Be 'choco'
+  }
+  It 'Cancel -> keine Pruefung' {
+    Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+    $s.Cancel = $true
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 0 -Exactly
+  }
+}
+
 # ================================================================== Invoke-InstallWorker (im Hauptthread, mit Mocks)
 
 Describe 'Invoke-InstallWorker' {
