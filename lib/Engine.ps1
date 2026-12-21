@@ -30,8 +30,10 @@ Invoke-InstallWorker -State $State
 
 function New-EngineItem {
   <# Item (synchronisierte Hashtable): Felder aus Ui.ps1 (Key, Name, Status, Progress, Method, Attempt, MaxAttempts, Message)
-     plus Program, Chain, ChainIndex, Reason, Reboot, Retry (letztes Ergebnis wiederholbar?), ManualUrl, HandedOver
-     (Job liegt in der Warteschlange bzw. beim Installations-Worker). #>
+     plus Program, Chain, ChainIndex, Reason, Reboot, Retry (Ergebnis des Versuchs wiederholbar?), ManualUrl, HandedOver
+     (Job liegt in der Warteschlange bzw. beim Installations-Worker) und RetryAny (in diesem Versuch war mindestens eine
+     Methode wiederholbar gescheitert - ueber die Kette gesammelt, damit ein spaeterer deterministischer Fehler es nicht
+     ueberschreibt). #>
   param([Parameter(Mandatory)]$Program, [int]$MaxAttempts = 3)
   $key = [string]$Program.Key
   $name = [string]$Program.Name
@@ -39,6 +41,7 @@ function New-EngineItem {
   return [hashtable]::Synchronized(@{
       Key = $key; Name = $name; Status = 'Wartend'; Progress = 0; Method = ''; Attempt = 1; MaxAttempts = $MaxAttempts; Message = ''
       Program = $Program; Chain = $null; ChainIndex = 0; Reason = ''; Reboot = $false; Retry = $false; ManualUrl = ''; HandedOver = $false
+      RetryAny = $false
     })
 }
 
@@ -134,22 +137,52 @@ function Get-FallbackManualUrl {
   return 'https://www.google.com/search?q=' + [Uri]::EscapeDataString($name) + '+download'
 }
 
+function Get-EngineStaticManualUrl {
+  <# Link fuer 'Manuell nötig' OHNE Netzwerkzugriff (laeuft auch im Installations-Worker; kein Resolver-Aufruf):
+     ManualUrl des Tabellen-Eintrags (Get-DirectSourceEntry), sonst Programm-Url, sonst winstall-Seite der winget-ID,
+     sonst Websuche nach dem Namen. Wirft nie. #>
+  param($Program)
+  try {
+    $e = Get-DirectSourceEntry -Program $Program
+    if ($null -ne $e -and -not [string]::IsNullOrWhiteSpace([string]$e.ManualUrl)) { return [string]$e.ManualUrl }
+  } catch { }
+  $u = ([string]$Program.Url).Trim()
+  if ($u -match '^https://') { return $u }
+  return (Get-FallbackManualUrl -Program $Program)
+}
+
+function Remove-EngineItemDir {
+  <# Loescht <WorkDir>\<Key> (heruntergeladene Installer des Programms), damit sich bei vielen Programmen nichts im
+     Arbeitsordner anhaeuft. Best effort, wirft nie, nur innerhalb von WorkDir. #>
+  param($State, [string]$Key)
+  try {
+    $work = [string]$State.Options.WorkDir
+    if (-not (Test-EngineWorkDirSafe -Path $work)) { return }
+    $safe = ConvertTo-SafeFileName $Key
+    if (-not $safe) { $safe = 'programm' }
+    $root = [IO.Path]::GetFullPath($work).TrimEnd('\')
+    $dir = [IO.Path]::GetFullPath((Join-Path $root $safe))
+    if (-not $dir.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { return }
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+  } catch { }
+}
+
 function Set-EngineItemFailed {
-  <# Misserfolg des aktuellen Versuchs. Wiederholbar und Versuche uebrig -> Fehlgeschlagen (Invoke-Run wiederholt).
-     Sonst: ManualUrl aus Resolve-DirectSource -> 'Manuell nötig' mit Link in Message, ohne -> Fehlgeschlagen. #>
+  <# Misserfolg des Versuchs ($Retry = ueber die ganze Kette gesammelt, nicht nur das letzte Ergebnis). Wiederholbar und
+     Versuche uebrig -> Fehlgeschlagen (Invoke-Run wiederholt). Sonst ist das der letzte Versuch dieses Programms
+     (Attempt = MaxAttempts, oder nicht wiederholbar -> es kommt keiner mehr) -> 'Manuell nötig' mit Link und Grund. #>
   param($State, $Item, [string]$Reason, [bool]$Retry)
   if (-not $Reason) { $Reason = 'Unbekannter Fehler' }
   $Item.Reason = $Reason
   $Item.Retry = $Retry
   $attemptsLeft = ([int]$Item.Attempt -lt [int]$Item.MaxAttempts)
   if (-not ($Retry -and $attemptsLeft)) {
-    $url = Get-EngineManualUrl -Program $Item.Program
-    if ($url) {
-      $Item.ManualUrl = $url; $Item.Message = $url
-      $Item.Status = 'Manuell nötig'
-      Write-Log -Level Warn -Message ('{0}: Manuell nötig ({1}) - {2}' -f $Item.Key, $Reason, $url)
-      return
-    }
+    $url = Get-EngineStaticManualUrl -Program $Item.Program
+    $Item.ManualUrl = $url
+    $Item.Message = 'Manuell nötig: {0} – Grund: {1}' -f $url, $Reason
+    $Item.Status = 'Manuell nötig'
+    Write-Log -Level Warn -Message ('{0}: Manuell nötig ({1}) - {2}' -f $Item.Key, $Reason, $url)
+    return
   }
   $Item.Message = $Reason
   $Item.Status = 'Fehlgeschlagen'
@@ -157,12 +190,12 @@ function Set-EngineItemFailed {
 }
 
 function Set-EngineItemError {
-  # Unerwartete Exception -> Fehlgeschlagen, Grund = Exception-Text (wiederholbar)
+  # Unerwartete Exception -> wiederholbarer Fehler (im letzten Versuch: Manuell nötig mit Link, wie jeder andere Misserfolg)
   param($Item, [string]$Reason)
   if ($null -eq $Item) { return }
   if (-not $Reason) { $Reason = 'Unbekannter Fehler' }
-  $Item.Reason = $Reason; $Item.Retry = $true; $Item.Message = $Reason
-  $Item.Status = 'Fehlgeschlagen'
+  $Item.RetryAny = $true
+  Set-EngineItemFailed -State $null -Item $Item -Reason $Reason -Retry $true
 }
 
 function Set-InstallOutcome {
@@ -192,14 +225,21 @@ function Set-InstallOutcome {
   $chain = [string[]]@()
   if ($null -ne $Item.Chain) { $chain = [string[]]@($Item.Chain) }
   $next = [int]$Item.ChainIndex + 1
-  if ((@('NotFound', 'Failed') -contains $kind) -and -not [bool]$Result.Retry -and $next -lt $chain.Count) {
+  # Wiederholbarkeit ueber die Kette sammeln: ein spaeterer deterministischer Fehler darf sie nicht ueberschreiben
+  $Item.RetryAny = ([bool]$Item.RetryAny -or [bool]$Result.Retry)
+  $final = ([int]$Item.Attempt -ge [int]$Item.MaxAttempts)
+  # weiter mit der naechsten Methode: NotFound/Failed ohne Retry immer; im letzten Versuch auch wiederholbare Fehler
+  # (es gibt keine Wiederholung mehr, also soll die Kette noch ausgeschoepft werden)
+  $advance = (@('NotFound', 'Failed') -contains $kind) -and -not [bool]$Result.Retry
+  if ($final -and [bool]$Result.Retry) { $advance = $true }
+  if ($advance -and $next -lt $chain.Count) {
     $Item.Reason = $reason; $Item.ChainIndex = $next; $Item.Progress = 0
     $Item.Message = '{0} - weiter mit {1}' -f $reason, $chain[$next]
     $Item.Status = 'Wartend'
     Write-Log -Message ('{0}: {1} - weiter mit {2}' -f $Item.Key, $reason, $chain[$next])
     return
   }
-  Set-EngineItemFailed -State $State -Item $Item -Reason $reason -Retry ([bool]$Result.Retry)
+  Set-EngineItemFailed -State $State -Item $Item -Reason $reason -Retry ([bool]$Item.RetryAny)
 }
 
 # ---------------------------------------------------------------- Download-Worker (im Pool)
@@ -245,7 +285,8 @@ function Invoke-ProgramWorker {
       return
     }
 
-    $lastReason = ''; $lastRetry = $false
+    if ($idx -eq 0) { $item.RetryAny = $false }   # neuer Durchlauf der Kette (neuer Versuch)
+    $lastReason = ''; $anyRetry = [bool]$item.RetryAny
     for ($i = $idx; $i -lt $chain.Count; $i++) {
       if ($State.Cancel) { return }
       $m = $chain[$i]
@@ -262,15 +303,19 @@ function Invoke-ProgramWorker {
         Write-Log -Message ('{0}: geladen via {1} ({2}) - in der Warteschlange' -f $Key, $m, $job['Kind'])
         return
       }
-      $lastReason = 'Kein Ergebnis'; $lastRetry = $true
-      if ($null -ne $r) { $lastReason = [string]$r.Reason; $lastRetry = [bool]$r.Retry }
+      $stepRetry = $true; $lastReason = 'Kein Ergebnis'
+      if ($null -ne $r) { $stepRetry = [bool]$r.Retry; $lastReason = [string]$r.Reason }
       if (-not $lastReason) { $lastReason = '{0}: unbekannter Fehler' -f $m }
+      # Wiederholbarkeit sammeln: ein spaeterer deterministischer Fehler (z. B. choco: kein Paket) darf sie nicht loeschen
+      $anyRetry = ($anyRetry -or $stepRetry); $item.RetryAny = $anyRetry
+      Remove-EngineItemDir -State $State -Key $Key   # Reste dieser Methode nicht liegen lassen
       if ($i + 1 -lt $chain.Count) { $item.Message = '{0} - weiter mit {1}' -f $lastReason, $chain[$i + 1] }
     }
-    Set-EngineItemFailed -State $State -Item $item -Reason $lastReason -Retry $lastRetry
+    Set-EngineItemFailed -State $State -Item $item -Reason $lastReason -Retry $anyRetry
   } catch {
     $msg = Get-EngineErrorText $_.Exception
     Write-Log -Level Error -Message ('{0}: Fehler im Download-Worker: {1}' -f $Key, $msg)
+    Remove-EngineItemDir -State $State -Key $Key
     Set-EngineItemError -Item $item -Reason $msg
   }
 }
@@ -340,12 +385,17 @@ function Invoke-QueuedInstall {
     $res = $null
     Add-EngineTrace -State $State -Kind 'start' -Key $key
     try { $res = Invoke-InstallJob -Job $Job -Tools $State.Tools -TimeoutSec $timeout }
-    finally { Add-EngineTrace -State $State -Kind 'end' -Key $key }
+    finally {
+      Add-EngineTrace -State $State -Kind 'end' -Key $key
+      # Installer wird nicht mehr gebraucht - vor dem Ergebnis (danach koennte schon die naechste Methode laden)
+      Remove-EngineItemDir -State $State -Key $key
+    }
     if ($State.Cancel) { $item.Reason = 'Abgebrochen'; $item.Message = 'Abgebrochen'; $item.Status = 'Fehlgeschlagen'; return }
     Set-InstallOutcome -State $State -Item $item -Job $Job -Result $res
   } catch {
     $msg = Get-EngineErrorText $_.Exception
     Write-Log -Level Error -Message ('{0}: Fehler im Installations-Worker: {1}' -f $key, $msg)
+    Remove-EngineItemDir -State $State -Key $key
     Set-EngineItemError -Item $item -Reason $msg
   } finally {
     $State.InstallerRunning = $null
@@ -635,7 +685,7 @@ function Invoke-Run {
         continue
       }
       $it.Attempt = [int]$it.Attempt + 1
-      $it.ChainIndex = 0; $it.Chain = $null; $it.Progress = 0; $it.Message = ''; $it.Retry = $false; $it.HandedOver = $false
+      $it.ChainIndex = 0; $it.Chain = $null; $it.Progress = 0; $it.Message = ''; $it.Retry = $false; $it.RetryAny = $false; $it.HandedOver = $false
       $it.Status = 'Wartend'
       $next.Add($k)
     }

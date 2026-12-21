@@ -66,6 +66,15 @@ function New-FakeLibDir {
   return $dir
 }
 
+function New-TestItemFiles {
+  # Legt <WorkDir>\<Key>\<Methode>\setup.exe an (wie ein fertiger Download) und gibt <WorkDir>\<Key> zurueck
+  param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Key, [string]$Method = 'winget')
+  $d = Join-Path (Join-Path $State.Options.WorkDir (ConvertTo-SafeFileName $Key)) $Method
+  New-Item -ItemType Directory -Path $d -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $d 'setup.exe') -Value 'x'
+  return (Split-Path -Parent $d)
+}
+
 function Get-TraceEvents {
   param($State)
   @($State.Trace.ToArray() | ForEach-Object {
@@ -164,6 +173,23 @@ function Invoke-ProgramWorker {
     'always.*'    { $item.Status = 'Fehlgeschlagen'; $item.Retry = $true; $item.Reason = 'immer kaputt' }
     'meanwhile.*' { $item.Status = 'Fehlgeschlagen'; $item.Retry = $true; $item.Reason = 'Netzfehler' }
   }
+}
+'@
+
+# Download-Phase: Versuch 1 -> winget scheitert wiederholbar (Netz), choco deterministisch (kein Paket); Versuch 2 klappt
+$script:FakeMixedDownload = @'
+function Invoke-MethodDownload {
+  param($Program, $Method, $Tools, $WorkDir, $State)
+  $key = [string]$Program.Key
+  $att = [int]$State.Items[$key].Attempt
+  $State.Trace.Enqueue('dl|' + $key + '|' + $Method + ':' + $att)
+  if ($att -eq 1) {
+    if ($Method -eq 'winget') { return @{ Ok = $false; Job = $null; Reason = 'winget: Keine Netzwerkverbindung'; Retry = $true } }
+    return @{ Ok = $false; Job = $null; Reason = 'choco: kein Paket gefunden'; Retry = $false }
+  }
+  return @{ Ok = $true; Reason = ''; Retry = $false; Job = @{
+    Key = $key; Method = $Method; Kind = 'local'; FilePath = (Join-Path $PSHOME 'powershell.exe')
+    Arguments = '-NoProfile -NonInteractive -Command "exit 0"'; SuccessCodes = [int[]]@(0); AsLimitedUser = $false; PackageId = $key } }
 }
 '@
 
@@ -358,21 +384,20 @@ Describe 'Invoke-ProgramWorker' {
       $s.InstallQueue.Count | Should Be 0
     }
   }
-  Context 'alle scheitern ohne Retry, ManualUrl vorhanden -> Manuell nötig' {
-    It 'alle scheitern ohne Retry, ManualUrl vorhanden -> Manuell nötig' {
+  Context 'alle scheitern ohne Retry (kein weiterer Versuch) -> Manuell nötig mit Link und Grund' {
+    It 'alle scheitern ohne Retry (kein weiterer Versuch) -> Manuell nötig mit Link und Grund' {
       Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'nicht gefunden'; Retry = $false } }
-      Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
       $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
       Invoke-ProgramWorker -State $s -Key 'foo.bar'
       $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
-      $s.Items['foo.bar'].Message | Should Be 'https://example.org/selbst'
+      $s.Items['foo.bar'].ManualUrl | Should Be 'https://winstall.app/apps/Foo.Bar'
+      $s.Items['foo.bar'].Message | Should Be 'Manuell nötig: https://winstall.app/apps/Foo.Bar – Grund: nicht gefunden'
       $s.Items['foo.bar'].Reason | Should Be 'nicht gefunden'
     }
   }
-  Context 'alle scheitern mit Retry, ManualUrl vorhanden: erst wiederholen, im letzten Versuch Manuell nötig' {
-    It 'alle scheitern mit Retry, ManualUrl vorhanden: erst wiederholen, im letzten Versuch Manuell nötig' {
+  Context 'alle scheitern mit Retry: erst wiederholen, im letzten Versuch Manuell nötig' {
+    It 'alle scheitern mit Retry: erst wiederholen, im letzten Versuch Manuell nötig' {
       Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'Netz weg'; Retry = $true } }
-      Mock Resolve-DirectSource { @{ Url = $null; Args = ''; ManualUrl = 'https://example.org/selbst' } }
       $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
       Invoke-ProgramWorker -State $s -Key 'foo.bar'
       $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
@@ -380,6 +405,91 @@ Describe 'Invoke-ProgramWorker' {
       $s.Items['foo.bar'].Attempt = 3; $s.Items['foo.bar'].MaxAttempts = 3; $s.Items['foo.bar'].ChainIndex = 0
       Invoke-ProgramWorker -State $s -Key 'foo.bar'
       $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+      $s.Items['foo.bar'].Message | Should Match 'Grund: Netz weg'
+    }
+  }
+  Context 'Retry-Flag wird über die Kette gesammelt: winget wiederholbar, choco deterministisch -> bleibt wiederholbar' {
+    It 'Retry-Flag wird über die Kette gesammelt: winget wiederholbar, choco deterministisch -> bleibt wiederholbar' {
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0}: nix' -f $Method); Retry = ($Method -eq 'winget') } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $i = $s.Items['foo.bar']
+      $i.Status | Should Be 'Fehlgeschlagen'
+      $i.Retry | Should Be $true
+      $i.Reason | Should Be 'choco: nix'
+      $i.Attempt | Should Be 1
+    }
+    It 'beginnt jeden neuen Durchlauf der Kette ohne altes Retry-Flag' {
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'kaputt'; Retry = $false } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      $s.Items['foo.bar'].RetryAny = $true   # Rest aus einem früheren Versuch
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Retry | Should Be $false
+    }
+  }
+  Context 'letzter Versuch: Manuell nötig mit Link ohne Netzwerkzugriff' {
+    Mock Resolve-DirectSource { throw 'Netzwerk/Resolver darf nicht aufgerufen werden' }
+    Mock Resolve-NvidiaAppUrl { throw 'Netzwerk/Resolver darf nicht aufgerufen werden' }
+    Mock Get-WebText { throw 'Netzwerk darf nicht aufgerufen werden' }
+    Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = 'Netz weg'; Retry = $true } }
+    $cases = @(
+      @{ Line = 'Foo.Bar # Foo';                                   Key = 'foo.bar';       Url = 'https://winstall.app/apps/Foo.Bar' },
+      @{ Line = 'Nur Ein Name';                                    Key = 'nur ein name';  Url = 'https://www.google.com/search?q=Nur%20Ein%20Name+download' },
+      @{ Line = 'AMD Chipset';                                     Key = 'amd chipset';   Url = 'https://www.amd.com/de/support/download/drivers.html' },
+      @{ Line = 'NVIDIA App';                                      Key = 'nvidia app';    Url = 'https://www.nvidia.com/de-de/software/nvidia-app/' },
+      @{ Line = 'Mit.Url | url:https://example.org/setup.exe # X'; Key = 'mit.url';       Url = 'https://example.org/setup.exe' }
+    )
+    foreach ($c in $cases) {
+      It ('{0} -> Link {1}' -f $c.Key, $c.Url) {
+        $s = New-TestState -Lines @($c.Line) -Tools $wgChoco -Options @{ MaxAttempts = 2 }
+        $s.Items[$c.Key].Attempt = 2   # = MaxAttempts
+        Invoke-ProgramWorker -State $s -Key $c.Key
+        $i = $s.Items[$c.Key]
+        $i.Status | Should Be 'Manuell nötig'
+        $i.ManualUrl | Should Be $c.Url
+        $i.Message | Should Be ('Manuell nötig: {0} – Grund: Netz weg' -f $c.Url)
+        $i.Reason | Should Be 'Netz weg'
+      }
+    }
+    It 'ruft weder Resolve-DirectSource noch Resolver noch Web auf' {
+      $s = New-TestState -Lines @('NVIDIA App') -Tools $wgChoco -Options @{ MaxAttempts = 1 }
+      Invoke-ProgramWorker -State $s -Key 'nvidia app'
+      $s.Items['nvidia app'].Status | Should Be 'Manuell nötig'
+      Assert-MockCalled Resolve-DirectSource -Scope It -Times 0 -Exactly
+      Assert-MockCalled Resolve-NvidiaAppUrl -Scope It -Times 0 -Exactly
+      Assert-MockCalled Get-WebText -Scope It -Times 0 -Exactly
+    }
+    It 'vor dem letzten Versuch bleibt ein wiederholbarer Fehler Fehlgeschlagen (kein Link)' {
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ MaxAttempts = 3 }
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['foo.bar'].Message | Should Be 'Netz weg'
+    }
+  }
+  Context 'Download-Phase räumt das Programm-Verzeichnis in WorkDir auf' {
+    It 'scheiternde Methoden hinterlassen nichts; andere Programme bleiben unberührt' {
+      Mock Invoke-MethodDownload {
+        $d = Join-Path (Join-Path $WorkDir (ConvertTo-SafeFileName ([string]$Program.Key))) $Method
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d 'halb.part') -Value 'x'
+        @{ Ok = $false; Job = $null; Reason = 'kaputt'; Retry = $false }
+      }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      $other = New-TestItemFiles -State $s -Key 'anderes.programm'
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      Test-Path -LiteralPath (Join-Path $s.Options.WorkDir 'foo.bar') | Should Be $false
+      Test-Path -LiteralPath (Join-Path $other 'winget\setup.exe') | Should Be $true
+    }
+    It 'erfolgreicher Download behält seine Dateien (der Installer braucht sie noch)' {
+      Mock Invoke-MethodDownload {
+        $d = Join-Path (Join-Path $WorkDir (ConvertTo-SafeFileName ([string]$Program.Key))) $Method
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d 'setup.exe') -Value 'x'
+        @{ Ok = $true; Reason = ''; Retry = $false; Job = @{ Key = [string]$Program.Key; Method = $Method; Kind = 'local'; FilePath = (Join-Path $d 'setup.exe'); Arguments = ''; SuccessCodes = [int[]]@(0); AsLimitedUser = $false; PackageId = '' } }
+      }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      Test-Path -LiteralPath (Join-Path $s.Options.WorkDir 'foo.bar\winget\setup.exe') | Should Be $true
     }
   }
   Context 'Exception -> Fehlgeschlagen mit Exception-Text' {
@@ -434,11 +544,86 @@ Describe 'Invoke-InstallWorker' {
       $s.Items['nochmal.bitte'].Status | Should Be 'Fehlgeschlagen'
       $s.Items['nochmal.bitte'].Retry | Should Be $true
       $s.Items['nochmal.bitte'].Reason | Should Match 'andere Installation'
-      $s.Items['ende.aus'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['ende.aus'].Status | Should Be 'Manuell nötig'   # nicht wiederholbar, Kette zu Ende -> kein weiterer Versuch
       $s.Items['ende.aus'].Retry | Should Be $false
+      $s.Items['ende.aus'].Message | Should Match 'Grund: winget: Exit-Code 5'
       $s.InstallerRunning | Should BeNullOrEmpty
       $s.InstallQueue.Count | Should Be 0
       @(Get-TraceEvents $s | Where-Object { $_.Kind -eq 'start' }).Count | Should Be 5
+    }
+  }
+  Context 'Retry-Flag wird auch hier gesammelt: früherer wiederholbarer Fehler + deterministischer Fehler -> wiederholbar' {
+    It 'Retry-Flag wird auch hier gesammelt: früherer wiederholbarer Fehler + deterministischer Fehler -> wiederholbar' {
+      Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Exit-Code 5 (0x00000005)' -ExitCode 5 }
+      $s = New-TestState -Lines @('Foo.Bar # Foo')
+      Set-Queued -State $s -Key 'foo.bar' -Chain @('winget', 'choco')
+      $s.Items['foo.bar'].ChainIndex = 1; $s.Items['foo.bar'].RetryAny = $true   # winget war per Netzfehler gescheitert
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['foo.bar'].Retry | Should Be $true
+    }
+  }
+  Context 'letzter Versuch: wiederholbarer Fehler geht zur nächsten Methode, am Kettenende Manuell nötig' {
+    Mock Invoke-InstallJob { New-Result -Result 'Busy' -Retry $true -Message 'Eine andere Installation läuft gerade' -ExitCode 1618 }
+    Mock Resolve-DirectSource { throw 'Netzwerk darf nicht aufgerufen werden' }
+    It 'letzter Versuch: wiederholbarer Fehler geht zur nächsten Methode, am Kettenende Manuell nötig' {
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Options @{ MaxAttempts = 1 }
+      Set-Queued -State $s -Key 'foo.bar' -Chain @('winget', 'choco')
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $i = $s.Items['foo.bar']
+      $i.Status | Should Be 'Wartend'
+      $i.ChainIndex | Should Be 1
+      $i.Reason | Should Match 'winget: Eine andere Installation'
+      # zweiter Durchlauf (choco) - Kette zu Ende
+      $i.ChainIndex = 1; $i.Method = 'choco'; $i.Status = 'Lädt herunter'; $i.HandedOver = $true
+      $s.InstallQueue.Enqueue((New-TestJob -Key 'foo.bar' -Command 'exit 0' -Method 'choco'))
+      Invoke-InstallWorker -State $s
+      $i.Status | Should Be 'Manuell nötig'
+      $i.ManualUrl | Should Be 'https://winstall.app/apps/Foo.Bar'
+      $i.Message | Should Be 'Manuell nötig: https://winstall.app/apps/Foo.Bar – Grund: choco: Eine andere Installation läuft gerade'
+      $i.Retry | Should Be $true
+      Assert-MockCalled Resolve-DirectSource -Scope It -Times 0 -Exactly
+    }
+    It 'nicht im letzten Versuch: wiederholbarer Fehler bleibt Fehlgeschlagen (wird von Invoke-Run wiederholt)' {
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Options @{ MaxAttempts = 3 }
+      Set-Queued -State $s -Key 'foo.bar' -Chain @('winget', 'choco')
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['foo.bar'].Retry | Should Be $true
+      $s.Items['foo.bar'].ChainIndex | Should Be 0
+    }
+  }
+  Context 'räumt <WorkDir>\<Key> nach dem Ergebnis auf (Erfolg, nächste Methode, Fehler)' {
+    It 'räumt <WorkDir>\<Key> nach dem Ergebnis auf (Erfolg, nächste Methode, Fehler)' {
+      Mock Invoke-InstallJob {
+        switch ($Job.Key) {
+          'gut.eins'   { New-Result -Result 'Success' -Message 'Erfolgreich' }
+          'weiter.zwei' { New-Result -Result 'NotFound' -Message 'Kein passendes Paket gefunden' }
+          'kaputt.drei' { New-Result -Result 'Failed' -Retry $true -Message 'Exit-Code 9' -ExitCode 9 }
+        }
+      }
+      $s = New-TestState -Lines @('Gut.Eins', 'Weiter.Zwei', 'Kaputt.Drei', 'Anderes.Vier')
+      $dirs = @{}
+      foreach ($k in 'gut.eins', 'weiter.zwei', 'kaputt.drei') { $dirs[$k] = New-TestItemFiles -State $s -Key $k; Set-Queued -State $s -Key $k }
+      $keep = New-TestItemFiles -State $s -Key 'anderes.vier'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      foreach ($k in 'gut.eins', 'weiter.zwei', 'kaputt.drei') { Test-Path -LiteralPath $dirs[$k] | Should Be $false }
+      $s.Items['weiter.zwei'].Status | Should Be 'Wartend'
+      Test-Path -LiteralPath (Join-Path $keep 'winget\setup.exe') | Should Be $true
+      Test-Path -LiteralPath $s.Options.WorkDir | Should Be $true
+    }
+    It 'räumt auch bei einer Exception im Job auf' {
+      Mock Invoke-InstallJob { throw 'Explodiert' }
+      $s = New-TestState -Lines @('Boom.Eins')
+      $dir = New-TestItemFiles -State $s -Key 'boom.eins'; Set-Queued -State $s -Key 'boom.eins'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      Test-Path -LiteralPath $dir | Should Be $false
+      $s.Items['boom.eins'].Status | Should Be 'Fehlgeschlagen'
     }
   }
   Context 'Exception in einem Job stoppt die anderen nicht' {
@@ -496,7 +681,7 @@ Describe 'Invoke-InstallWorker' {
       Invoke-InstallWorker -State $s
       Assert-MockCalled Initialize-Choco -Scope It -Times 1 -Exactly
       $s.Tools.ChocoInstallable | Should Be $false
-      $s.Items['choco.eins'].Status | Should Be 'Fehlgeschlagen'
+      $s.Items['choco.eins'].Status | Should Be 'Manuell nötig'   # nicht wiederholbar, Kette zu Ende -> Link statt Fehlgeschlagen
     }
   }
   Context 'Cancel -> keine weiteren Jobs' {
@@ -636,6 +821,17 @@ Describe 'Invoke-Run Wiederholungen' {
     $s.Note | Should BeNullOrEmpty
     Assert-MockCalled Get-InstalledInventory -Scope It -Times 2 -Exactly
   }
+  It 'winget wiederholbar + choco deterministisch gescheitert -> Item bleibt wiederholbar und wird von Invoke-Run wiederholt' {
+    $lib = New-FakeLibDir $script:FakeMixedDownload
+    $tools = @{ Winget = 'C:\fake\winget.exe'; WingetCanDownload = $true; Choco = $null; ChocoInstallable = $true }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $tools -Options @{ LibDir = $lib }
+    Invoke-Run -State $s -Keys @($s.Items.Keys) -MaxParallel 1 -Retries 1 -Render {}
+    $i = $s.Items['foo.bar']
+    $i.Attempt | Should Be 2
+    $i.Status | Should Be 'Erfolgreich'
+    (@(Get-TraceEvents $s | Where-Object { $_.Kind -eq 'dl' } | ForEach-Object { $_.Value }) -join ',') | Should Be 'winget:1,choco:1,winget:2'
+    Assert-MockCalled Get-InstalledInventory -Scope It -Times 1 -Exactly
+  }
   It 'Retries 0 -> keine Wiederholung' {
     $lib = New-FakeLibDir $script:FakeRetry
     $s = New-TestState -Lines @('Always.Drei') -Options @{ LibDir = $lib }
@@ -648,6 +844,36 @@ Describe 'Invoke-Run Wiederholungen' {
 }
 
 # ================================================================== Stop-Engine
+
+Describe 'Remove-EngineItemDir' {
+  It 'löscht nur <WorkDir>\<Key>, nie etwas außerhalb' {
+    $s = New-TestState
+    $inside = New-TestItemFiles -State $s -Key 'foo.bar'
+    $outside = Join-Path $TestDrive 'ausserhalb'
+    New-Item -ItemType Directory -Path $outside -Force | Out-Null
+    Remove-EngineItemDir -State $s -Key '..\..\ausserhalb'
+    Remove-EngineItemDir -State $s -Key '..'
+    Remove-EngineItemDir -State $s -Key ''
+    Test-Path -LiteralPath $outside | Should Be $true
+    Test-Path -LiteralPath $s.Options.WorkDir | Should Be $true
+    Remove-EngineItemDir -State $s -Key 'foo.bar'
+    Test-Path -LiteralPath $inside | Should Be $false
+  }
+  It 'fasst bei unsicherem WorkDir (hier: TEMP selbst) nichts an' {
+    $name = 'engtest_' + [guid]::NewGuid().ToString('N')
+    $dir = Join-Path $env:TEMP $name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    try {
+      $s = New-TestState -Options @{ WorkDir = $env:TEMP }
+      Remove-EngineItemDir -State $s -Key $name
+      Test-Path -LiteralPath $dir | Should Be $true
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  It 'wirft nie, auch wenn WorkDir fehlt' {
+    $s = New-TestState
+    { Remove-EngineItemDir -State $s -Key 'gibt.es.nicht' } | Should Not Throw
+  }
+}
 
 Describe 'Stop-Engine' {
   It 'Abbruch beendet den laufenden Installer-Prozess, markiert das Item und löscht WorkDir' {
