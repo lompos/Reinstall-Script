@@ -42,9 +42,12 @@ jobs:
           "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
           Write-Host "Version $v (Tag v$v)"
 
+      # Dieser Schritt muss in release.yml und test.yml wortgleich bleiben (tests\Build-Release.Tests.ps1 prueft das).
+      # GitHub setzt bei "shell: powershell" $ErrorActionPreference = 'stop' voran; die Tests laufen nur mit 'Continue'.
       - name: Tests (Pester 3.4.0)
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Continue'
           $m = Get-Module -ListAvailable Pester | Where-Object { $_.Version -eq [version]'3.4.0' }
           if (-not $m) {
             Install-Module Pester -RequiredVersion 3.4.0 -Force -SkipPublisherCheck -Scope CurrentUser
@@ -69,7 +72,18 @@ jobs:
           ZIP: ${{ steps.build.outputs.zip }}
           SHA: ${{ github.sha }}
         run: |
+          # Kurzer Release-Text (reiner Text, ohne BOM): LIESMICH.txt wuerde als Markdown/HTML falsch dargestellt
+          # ("<Version>" als HTML-Tag, "====" als Ueberschrift). LIESMICH.txt bleibt unveraendert in der ZIP.
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.txt'
+          $lines = @(
+            'Reinstall-Script: installiert die Programme aus programme.txt auf einem frischen Windows.',
+            '',
+            'ZIP herunterladen -> Rechtsklick -> Alle extrahieren -> Start.bat doppelklicken.',
+            '',
+            'Nicht direkt aus der ZIP heraus starten. Details in LIESMICH.txt in der ZIP.'
+          )
+          [IO.File]::WriteAllText($notes, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
           # Bei workflow_dispatch existiert das Tag noch nicht: --target legt es auf dem Commit an.
           # Bei einem gepushten Tag wird das vorhandene Tag verwendet.
-          gh release create $env:TAG $env:ZIP --title $env:TAG --notes-file LIESMICH.txt --target $env:SHA
+          gh release create $env:TAG $env:ZIP --title $env:TAG --notes-file $notes --target $env:SHA
           if ($LASTEXITCODE -ne 0) { throw "gh release create fehlgeschlagen (Exit $LASTEXITCODE)" }
