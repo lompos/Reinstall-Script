@@ -81,6 +81,8 @@ foreach ($e in @(
     @(0x8A15010D, 'AlreadyInstalled', $false, $false, 'Bereits installiert'),
     @(0x8A15002B, 'AlreadyInstalled', $false, $false, 'Bereits aktuell, kein Update nötig'),
     @(0x8A15010E, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),
+    @(1638,       'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # ERROR_PRODUCT_VERSION (VC++/.NET-Redistributables)
+    @(0x80070666, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # HRESULT dazu (-2147023258)
     @(0x8A150014, 'NotFound',         $false, $false, 'Kein passendes Paket gefunden'),
     @(1618,       'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150102, 'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),

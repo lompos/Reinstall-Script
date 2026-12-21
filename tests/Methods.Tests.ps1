@@ -75,6 +75,13 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
   It 'bereits installiert: 0x8A15010D, 0x8A15002B, 0x8A15010E (Downgrade)' {
     foreach ($c in @(0x8A15010D, 0x8A15002B, 0x8A15010E)) { (Get-ExitCodeInfo $c).Result | Should Be 'AlreadyInstalled' }
   }
+  It 'neuere Version bereits installiert: 1638 und 0x80070666 (VC++/.NET), auch vorzeichenlos' {
+    foreach ($c in @(1638, 0x80070666, -2147023258, 2147944038, 2147944038L)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'AlreadyInstalled'; $r.Retry | Should Be $false; $r.Reboot | Should Be $false
+      $r.Message | Should Match 'Neuere Version'
+    }
+  }
   It 'Busy mit Retry: 0x8A150102, 0x8A150101, 0x8A150103, 0x8A150111' {
     foreach ($c in @(0x8A150102, 0x8A150101, 0x8A150103, 0x8A150111)) {
       $r = Get-ExitCodeInfo $c; $r.Result | Should Be 'Busy'; $r.Retry | Should Be $true
