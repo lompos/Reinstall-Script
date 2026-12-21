@@ -49,7 +49,7 @@ function Add-TestInstallJob {
 
 function Set-Queued {
   # Item als "geladen, Job in der Warteschlange" markieren (fuer Invoke-InstallWorker im Hauptthread)
-  param($State, [string]$Key, [string[]]$Chain = @('winget', 'choco'), [string]$Kind = 'local')
+  param($State, [string]$Key, [string[]]$Chain = @('winget', 'choco'), [string]$Kind = 'winget-install')
   $item = $State.Items[$Key]
   $item.Chain = $Chain; $item.ChainIndex = 0; $item.Method = $Chain[0]
   $item.Status = 'Lädt herunter'; $item.Progress = 100; $item.HandedOver = $true
@@ -152,6 +152,7 @@ function Invoke-ProgramWorker {
   $m = $item.Chain[[int]$item.ChainIndex]
   $code = 0
   if ($m -eq 'winget') { $code = -1978335212 }
+  $item.WingetInstallTried = $true   # der winget-install-Zwischenschritt (Engine) ist hier nicht Thema
   $item.Method = $m; $item.Status = 'Lädt herunter'; $item.Progress = 100; $item.HandedOver = $true
   $State.Trace.Enqueue('pool|' + $Key + '|' + $m)
   $State.InstallQueue.Enqueue(@{
@@ -873,6 +874,145 @@ Describe 'Invoke-InstallWorker' {
       Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
       $s.Items['gut.eins'].Status | Should Be 'Geplant (DryRun)'
     }
+  }
+}
+
+# ================================================================== winget 'local' scheitert -> einmal 'winget install'
+
+Describe 'Set-InstallOutcome: scheiterndes winget-local versucht einmal winget install' {
+  Mock Test-InstallerBusy { $null }
+  Mock Resolve-DirectSource { throw 'Netzwerk darf nicht aufgerufen werden' }
+
+  function New-LocalFailState {
+    param([string]$Method = 'winget', [string]$Kind = 'local', [int]$MaxAttempts = 3, [string[]]$Chain = @('winget', 'choco'))
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Options @{ MaxAttempts = $MaxAttempts }
+    Set-Queued -State $s -Key 'foo.bar' -Chain $Chain
+    $tmp = $null; [void]$s.InstallQueue.TryDequeue([ref]$tmp)
+    $s.Items['foo.bar'].Method = $Method
+    $job = New-TestJob -Key 'foo.bar' -Command 'exit 0' -Method $Method -Kind $Kind
+    $job.AsLimitedUser = $true; $job.PackageId = 'Foo.Bar'
+    return @{ State = $s; Item = $s.Items['foo.bar']; Job = $job }
+  }
+
+  It 'Fehler (nicht wiederholbar): genau ein winget-install-Job mit derselben PackageId, Kette bleibt stehen' {
+    $t = New-LocalFailState
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5)
+    $t.State.InstallQueue.Count | Should Be 1
+    $q = $null; [void]$t.State.InstallQueue.TryDequeue([ref]$q)
+    $q.Kind | Should Be 'winget-install'
+    $q.Method | Should Be 'winget'
+    $q.Key | Should Be 'foo.bar'
+    $q.PackageId | Should Be 'Foo.Bar'
+    $q.AsLimitedUser | Should Be $true
+    $t.Item.WingetInstallTried | Should Be $true
+    $t.Item.ChainIndex | Should Be 0
+    $t.Item.HandedOver | Should Be $true
+    $t.Item.Status | Should Be 'Lädt herunter'
+    $t.Item.RetryAny | Should Be $false
+  }
+  It 'wiederholbarer Fehler: ebenfalls winget install, Retry-Flag wird für später gesammelt' {
+    $t = New-LocalFailState
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Busy' -Retry $true -Message 'Andere Installation' -ExitCode 1618)
+    $t.State.InstallQueue.Count | Should Be 1
+    $t.Item.RetryAny | Should Be $true
+    $t.Item.Status | Should Be 'Lädt herunter'
+  }
+  It 'zweiter Fehlschlag eines winget-local-Jobs im selben Lauf: kein zweiter winget-install-Job' {
+    $t = New-LocalFailState
+    $t.Item.WingetInstallTried = $true
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5)
+    $t.State.InstallQueue.Count | Should Be 0
+    $t.Item.Status | Should Be 'Wartend'
+    $t.Item.ChainIndex | Should Be 1
+  }
+  It 'winget-install scheitert ohne Retry -> bestehende Logik: weiter mit der nächsten Methode' {
+    $t = New-LocalFailState -Kind 'winget-install'
+    $t.Item.WingetInstallTried = $true
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'NotFound' -Message 'Kein passendes Paket gefunden')
+    $t.State.InstallQueue.Count | Should Be 0
+    $t.Item.Status | Should Be 'Wartend'
+    $t.Item.ChainIndex | Should Be 1
+  }
+  It 'winget-install scheitert wiederholbar -> Fehlgeschlagen (Invoke-Run wiederholt); im letzten Versuch nächste Methode' {
+    $t = New-LocalFailState -Kind 'winget-install'
+    $t.Item.WingetInstallTried = $true
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Busy' -Retry $true -Message 'Andere Installation' -ExitCode 1618)
+    $t.Item.Status | Should Be 'Fehlgeschlagen'
+    $t.Item.Retry | Should Be $true
+    $t.State.InstallQueue.Count | Should Be 0
+    $t2 = New-LocalFailState -Kind 'winget-install' -MaxAttempts 1
+    $t2.Item.WingetInstallTried = $true
+    Set-InstallOutcome -State $t2.State -Item $t2.Item -Job $t2.Job -Result (New-Result -Result 'Busy' -Retry $true -Message 'Andere Installation' -ExitCode 1618)
+    $t2.Item.Status | Should Be 'Wartend'
+    $t2.Item.ChainIndex | Should Be 1
+  }
+  It 'winget-local Erfolg oder bereits installiert -> kein zusätzlicher Job' {
+    $t = New-LocalFailState
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Success' -Message 'Erfolgreich')
+    $t.State.InstallQueue.Count | Should Be 0
+    $t.Item.Status | Should Be 'Erfolgreich'
+    $t.Item.WingetInstallTried | Should Not Be $true
+    $u = New-LocalFailState
+    Set-InstallOutcome -State $u.State -Item $u.Item -Job $u.Job -Result (New-Result -Result 'AlreadyInstalled' -Message 'Bereits installiert')
+    $u.State.InstallQueue.Count | Should Be 0
+    $u.Item.Status | Should Be 'Bereits installiert'
+  }
+  It 'andere Methoden (direct local, choco) lösen keinen winget-install aus' {
+    foreach ($pair in @(@('direct', 'local'), @('choco', 'choco-install'))) {
+      $t = New-LocalFailState -Method $pair[0] -Kind $pair[1] -Chain @('direct', 'choco')
+      Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5)
+      $t.State.InstallQueue.Count | Should Be 0
+      $t.Item.ChainIndex | Should Be 1
+    }
+  }
+  It 'ohne PackageId wird kein winget-install eingereiht' {
+    $t = New-LocalFailState
+    $t.Job.PackageId = ''
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5)
+    $t.State.InstallQueue.Count | Should Be 0
+    $t.Item.ChainIndex | Should Be 1
+  }
+  It 'Installations-Worker: local scheitert, winget-install läuft danach und gelingt -> Erfolgreich, zwei Aufrufe' {
+    Mock Invoke-InstallJob {
+      if ($Job.Kind -eq 'local') { New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5 }
+      else { New-Result -Result 'Success' -Message 'Erfolgreich' }
+    }
+    $s = New-TestState -Lines @('Foo.Bar # Foo')
+    Set-Queued -State $s -Key 'foo.bar' -Chain @('winget', 'choco') -Kind 'local'
+    $s.BatchDone = $true
+    Invoke-InstallWorker -State $s
+    $s.Items['foo.bar'].Status | Should Be 'Erfolgreich'
+    Assert-MockCalled Invoke-InstallJob -Scope It -Times 2 -Exactly
+    Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly -ParameterFilter { $Job.Kind -eq 'winget-install' }
+  }
+  It 'Installations-Worker: local und winget-install scheitern -> nächste Methode, winget-install nur einmal' {
+    Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5 }
+    $s = New-TestState -Lines @('Foo.Bar # Foo')
+    Set-Queued -State $s -Key 'foo.bar' -Chain @('winget', 'choco') -Kind 'local'
+    $s.BatchDone = $true
+    Invoke-InstallWorker -State $s
+    $s.Items['foo.bar'].Status | Should Be 'Wartend'
+    $s.Items['foo.bar'].ChainIndex | Should Be 1
+    Assert-MockCalled Invoke-InstallJob -Scope It -Times 2 -Exactly
+  }
+  It 'DryRun: führt weder local noch winget-install aus' {
+    Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'x' -ExitCode 5 }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Options @{ DryRun = $true }
+    Set-Queued -State $s -Key 'foo.bar' -Kind 'local'
+    $s.BatchDone = $true
+    Invoke-InstallWorker -State $s
+    Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
+    $s.Items['foo.bar'].Status | Should Be 'Geplant (DryRun)'
+    $s.InstallQueue.Count | Should Be 0
+  }
+  It 'Invoke-Run setzt WingetInstallTried pro Versuch zurück' {
+    $lib = New-FakeLibDir $script:FakeRetry
+    $s = New-TestState -Lines @('Retry.Eins') -Options @{ LibDir = $lib; RetryPauseSec = 0 }
+    Mock Get-InstalledInventory { $null }
+    $s.Items['retry.eins'].WingetInstallTried = $true
+    Invoke-Run -State $s -Keys @($s.Items.Keys) -MaxParallel 1 -Retries 1 -Render {}
+    $s.Items['retry.eins'].Attempt | Should Be 2
+    $s.Items['retry.eins'].WingetInstallTried | Should Be $false
   }
 }
 
