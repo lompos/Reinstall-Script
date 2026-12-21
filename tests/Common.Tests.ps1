@@ -1,0 +1,123 @@
+﻿. "$PSScriptRoot\..\lib\Common.ps1"
+
+Describe 'Status-Konstanten' {
+  It 'enthaelt die exakten Statustexte' {
+    ($Script:StatusTerminal -join '|') | Should Be 'Erfolgreich|Bereits installiert|Fehlgeschlagen|Manuell nötig|Geplant (DryRun)'
+    ($Script:StatusActive -join '|') | Should Be 'Prüfe|Lädt herunter|Installiert gerade'
+  }
+}
+
+Describe 'Initialize-Log / Write-Log' {
+  $oldLog = $env:REINSTALL_LOG
+  It 'legt Ordner und Datei an, setzt REINSTALL_LOG und schreibt Zeilen' {
+    $dir = Join-Path $TestDrive 'logs'
+    $path = Initialize-Log -Directory $dir
+    Test-Path -LiteralPath $path | Should Be $true
+    $path | Should Match 'Install_\d{8}_\d{6}\.log$'
+    $env:REINSTALL_LOG | Should Be $path
+    Write-Log -Message 'Hallo Welt äöü'
+    Write-Log -Message 'Achtung' -Level Warn
+    Write-Log -Message 'Kaputt' -Level Error
+    $c = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+    $c | Should Match 'INFO\s*\] Hallo Welt äöü'
+    $c | Should Match 'WARN\s*\] Achtung'
+    $c | Should Match 'ERROR\s*\] Kaputt'
+    $c | Should Match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
+  }
+  It 'schreibt nichts und wirft nicht, wenn kein Log initialisiert ist' {
+    $env:REINSTALL_LOG = $null
+    { Write-Log -Message 'ins Leere' } | Should Not Throw
+  }
+  It 'ist thread-sicher: parallele Runspaces verlieren keine Zeilen' {
+    $path = Initialize-Log -Directory (Join-Path $TestDrive 'logs2')
+    $common = (Resolve-Path "$PSScriptRoot\..\lib\Common.ps1").Path
+    $pool = [runspacefactory]::CreateRunspacePool(1, 4)
+    $pool.Open()
+    $jobs = foreach ($t in 1..4) {
+      $ps = [powershell]::Create()
+      $ps.RunspacePool = $pool
+      [void]$ps.AddScript({ param($common, $t) . $common; foreach ($n in 1..25) { Write-Log -Message (("T{0} Zeile {1} " -f $t, $n) + ('x' * 200)) } }).AddArgument($common).AddArgument($t)
+      @{ Ps = $ps; Handle = $ps.BeginInvoke() }
+    }
+    foreach ($j in $jobs) { $j.Ps.EndInvoke($j.Handle); $j.Ps.Dispose() }
+    $pool.Close()
+    $lines = @(Get-Content -LiteralPath $path -Encoding UTF8)
+    $lines.Count | Should Be 101   # 100 Testzeilen + Startzeile von Initialize-Log
+    @($lines | Where-Object { $_ -match '\[INFO\s*\] T\d Zeile \d+ x{200}$' }).Count | Should Be 100
+  }
+  $env:REINSTALL_LOG = $oldLog
+}
+
+Describe 'Invoke-ProcessWithTimeout' {
+  It 'liefert Exit-Code und Ausgabe' {
+    $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Write-Output hallo; exit 3"' -TimeoutSec 30
+    $r.ExitCode | Should Be 3
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'hallo'
+  }
+  It 'liefert Exit-Code 0 bei Erfolg' {
+    (Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c exit 0' -TimeoutSec 30).ExitCode | Should Be 0
+  }
+  It 'ruft OnOutputLine pro Zeile auf (auch stderr)' {
+    $script:seen = New-Object System.Collections.ArrayList
+    $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Write-Output eins; [Console]::Error.WriteLine(''zwei''); Write-Output drei"' -TimeoutSec 30 -OnOutputLine { param($l) [void]$script:seen.Add($l) }
+    $r.ExitCode | Should Be 0
+    ($script:seen -contains 'eins') | Should Be $true
+    ($script:seen -contains 'zwei') | Should Be $true
+    ($script:seen -contains 'drei') | Should Be $true
+  }
+  It 'bricht bei Timeout ab und meldet TimedOut' {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Start-Sleep -Seconds 60"' -TimeoutSec 2
+    $sw.Stop()
+    $r.TimedOut | Should Be $true
+    $r.ExitCode | Should Not Be 0
+    ($sw.Elapsed.TotalSeconds -lt 20) | Should Be $true
+  }
+  It 'beendet bei Timeout den ganzen Prozessbaum' {
+    # Kindprozess mit eindeutiger Kommandozeile starten; nach dem Timeout darf er nicht mehr laufen
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 47 127.0.0.1 >nul' -TimeoutSec 2
+    $r.TimedOut | Should Be $true
+    Start-Sleep -Milliseconds 500
+    @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { $_.CommandLine -match '-n 47 ' }).Count | Should Be 0
+  }
+  It 'verliert die letzte Zeile nicht, wenn der Prozess >1 s still war und dann Fehlertext schreibt und endet' {
+    $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Start-Sleep -Seconds 2; [Console]::Error.WriteLine(''LETZTE-FEHLERZEILE''); exit 5"' -TimeoutSec 30
+    $r.ExitCode | Should Be 5
+    $r.TimedOut | Should Be $false
+    $r.Output | Should Match 'LETZTE-FEHLERZEILE'
+  }
+  It 'haengt nicht, wenn ein Enkelprozess nach Prozessende die Pipe offen haelt und weiterschreibt' {
+    # cmd endet sofort; das per 'start /b' gestartete powershell erbt die Pipes und schreibt noch ~15 s
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c start /b powershell.exe -NoProfile -Command "1..15 | ForEach-Object { Write-Output tick; Start-Sleep -Seconds 1 }"' -TimeoutSec 60
+    $sw.Stop()
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Be 0
+    ($sw.Elapsed.TotalSeconds -lt 12) | Should Be $true
+  }
+  It 'wirft nicht bei nicht vorhandener Datei, sondern meldet Fehler' {
+    $r = Invoke-ProcessWithTimeout -FilePath 'C:\gibt\es\nicht.exe' -Arguments '' -TimeoutSec 5
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Not Be 0
+  }
+}
+
+Describe 'New-LimitedUserWrapperScript (Invoke-AsLimitedUser, nur Skriptbau)' {
+  It 'erzeugt syntaktisch gueltigen Code, auch bei Apostrophen in Pfaden' {
+    $s = New-LimitedUserWrapperScript -FilePath "C:\Temp\O'Brien\setup.exe" -Arguments "/S /D='C:\a b'" -ExitCodeFile "C:\Temp\x'y\exit.txt"
+    $errors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($s, [ref]$null, [ref]$errors)
+    @($errors).Count | Should Be 0
+    $s | Should Match "O''Brien"
+    $s | Should Match 'exit\.txt'
+  }
+  It 'fuehrt den Wrapper mit einem harmlosen Programm aus und schreibt den Exit-Code' {
+    $f = Join-Path $TestDrive 'code.txt'
+    $s = New-LimitedUserWrapperScript -FilePath 'cmd.exe' -Arguments '/c exit 7' -ExitCodeFile $f
+    $w = Join-Path $TestDrive 'wrap.ps1'
+    [IO.File]::WriteAllText($w, $s, (New-Object Text.UTF8Encoding $true))
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $w
+    (Get-Content -LiteralPath $f -Raw).Trim() | Should Be '7'
+  }
+}

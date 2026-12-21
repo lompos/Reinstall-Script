@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versionsnummer ohne v (z. B. 1.0.0); das Tag v<version> legt der Workflow an'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Version bestimmen
+        id: ver
+        shell: powershell
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $v = $env:INPUT_VERSION.Trim()
+          } else {
+            $v = $env:REF_NAME
+          }
+          if ($v.StartsWith('v')) { $v = $v.Substring(1) }
+          if ($v -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') { throw "Ungueltige Version: '$v'" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+          "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+          Write-Host "Version $v (Tag v$v)"
+
+      # Dieser Schritt muss in release.yml und test.yml wortgleich bleiben (tests\Build-Release.Tests.ps1 prueft das).
+      # GitHub setzt bei "shell: powershell" $ErrorActionPreference = 'stop' voran; die Tests laufen nur mit 'Continue'.
+      - name: Tests (Pester 3.4.0)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $m = Get-Module -ListAvailable Pester | Where-Object { $_.Version -eq [version]'3.4.0' }
+          if (-not $m) {
+            Install-Module Pester -RequiredVersion 3.4.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+          Import-Module Pester -RequiredVersion 3.4.0 -Force
+          Invoke-Pester -Script .\tests -EnableExit
+
+      - name: ZIP bauen
+        id: build
+        shell: powershell
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $zip = & .\tools\Build-Release.ps1 -Version $env:VERSION -OutDir "$env:RUNNER_TEMP\release"
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+          Write-Host "ZIP: $zip"
+
+      - name: Release anlegen
+        shell: powershell
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          ZIP: ${{ steps.build.outputs.zip }}
+          SHA: ${{ github.sha }}
+        run: |
+          # Kurzer Release-Text (reiner Text, ohne BOM): LIESMICH.txt wuerde als Markdown/HTML falsch dargestellt
+          # ("<Version>" als HTML-Tag, "====" als Ueberschrift). LIESMICH.txt bleibt unveraendert in der ZIP.
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.txt'
+          $lines = @(
+            'Reinstall-Script: installiert die Programme aus programme.txt auf einem frischen Windows.',
+            '',
+            'ZIP herunterladen -> Rechtsklick -> Alle extrahieren -> Start.bat doppelklicken.',
+            '',
+            'Nicht direkt aus der ZIP heraus starten. Details in LIESMICH.txt in der ZIP.'
+          )
+          [IO.File]::WriteAllText($notes, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+          # Bei workflow_dispatch existiert das Tag noch nicht: --target legt es auf dem Commit an.
+          # Bei einem gepushten Tag wird das vorhandene Tag verwendet.
+          gh release create $env:TAG $env:ZIP --title $env:TAG --notes-file $notes --target $env:SHA
+          if ($LASTEXITCODE -ne 0) { throw "gh release create fehlgeschlagen (Exit $LASTEXITCODE)" }

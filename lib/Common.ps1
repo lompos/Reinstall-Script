@@ -1,0 +1,230 @@
+﻿# Common.ps1 - Status-Konstanten, Log, Hilfsfunktionen (Prozess mit Timeout, als normaler Benutzer ausfuehren)
+# Wird vom Hauptthread UND von den Runspaces per Dot-Sourcing geladen. Keine Abhaengigkeit von Variablen,
+# die anderswo gesetzt werden (der Logpfad steht deshalb zusaetzlich in $env:REINSTALL_LOG).
+
+$Script:StatusTerminal = @('Erfolgreich', 'Bereits installiert', 'Fehlgeschlagen', 'Manuell nötig', 'Geplant (DryRun)')
+$Script:StatusActive   = @('Prüfe', 'Lädt herunter', 'Installiert gerade')
+
+# ---------------------------------------------------------------- Log
+
+function Initialize-Log {
+  <# Legt <Directory>\Install_yyyyMMdd_HHmmss.log an, setzt $env:REINSTALL_LOG und gibt den Pfad zurueck. #>
+  param([Parameter(Mandatory)][string]$Directory)
+  if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Path $Directory -Force | Out-Null }
+  $path = Join-Path $Directory ('Install_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
+  $env:REINSTALL_LOG = $path
+  Write-Log -Message 'Log gestartet'
+  return $path
+}
+
+function Write-Log {
+  <# Haengt eine Zeile an das Log (Pfad aus $env:REINSTALL_LOG). Thread-sicher ueber den Mutex Local\ReinstallScriptLog.
+     Wirft nie: ein Logfehler darf die Installation nicht stoeren. #>
+  param(
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Message,
+    [ValidateSet('Info', 'Warn', 'Error')][string]$Level = 'Info'
+  )
+  $path = $env:REINSTALL_LOG
+  if ([string]::IsNullOrEmpty($path)) { return }
+  $tag = switch ($Level) { 'Warn' { 'WARN ' } 'Error' { 'ERROR' } default { 'INFO ' } }
+  $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [{1}] {2}{3}' -f (Get-Date), $tag, $Message, [Environment]::NewLine
+  $mutex = $null
+  $locked = $false
+  try {
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\ReinstallScriptLog')
+    try { $locked = $mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+    # AppendAllText schreibt bei neuer/leerer Datei die BOM, danach nicht mehr
+    [System.IO.File]::AppendAllText($path, $line, (New-Object System.Text.UTF8Encoding $true))
+  } catch {
+    # bewusst verschluckt
+  } finally {
+    if ($mutex) {
+      if ($locked) { try { $mutex.ReleaseMutex() } catch { } }
+      $mutex.Dispose()
+    }
+  }
+}
+
+# ---------------------------------------------------------------- Prozess mit Timeout
+
+function Invoke-ProcessWithTimeout {
+  <# Startet einen Prozess, liest stdout+stderr zeilenweise (optional an -OnOutputLine) und beendet bei Timeout
+     den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout.
+     Rueckgabe: @{ ExitCode; TimedOut; Output }. Wirft nicht; ein nicht startbarer Prozess liefert ExitCode -1. #>
+  param(
+    [Parameter(Mandatory)][string]$FilePath,
+    [string]$Arguments = '',
+    [int]$TimeoutSec = 0,
+    [scriptblock]$OnOutputLine
+  )
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.Arguments = $Arguments
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.RedirectStandardInput = $true
+
+  $sb = New-Object System.Text.StringBuilder
+  $p = $null
+  try {
+    $p = [System.Diagnostics.Process]::Start($psi)
+  } catch {
+    return @{ ExitCode = -1; TimedOut = $false; Output = $_.Exception.Message }
+  }
+  try { $p.StandardInput.Close() } catch { }   # Installer, die auf stdin warten, sofort mit EOF bedienen
+
+  $streams = @(
+    @{ Reader = $p.StandardOutput; Task = $null; Done = $false },
+    @{ Reader = $p.StandardError;  Task = $null; Done = $false }
+  )
+  $deadline = $null
+  if ($TimeoutSec -gt 0) { $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec) }
+  $timedOut = $false
+  $lastProgress = [DateTime]::UtcNow
+  $exitSeen = $null
+  $drainCapSec = 5   # hoechstens so lange nach Prozessende noch auf Ausgabe warten
+
+  while ($true) {
+    $progress = $false
+    foreach ($s in $streams) {
+      if ($s.Done) { continue }
+      if ($null -eq $s.Task) { $s.Task = $s.Reader.ReadLineAsync() }
+      if (-not $s.Task.IsCompleted) { continue }
+      $line = $null
+      try { $line = $s.Task.Result } catch { $s.Done = $true; continue }
+      if ($null -eq $line) { $s.Done = $true; continue }   # EOF
+      $s.Task = $null
+      $progress = $true
+      [void]$sb.AppendLine($line)
+      if ($OnOutputLine) { try { & $OnOutputLine $line } catch { } }
+    }
+    $now = [DateTime]::UtcNow
+    if ($progress) { $lastProgress = $now }
+
+    $bothDone = $streams[0].Done -and $streams[1].Done
+    if ($p.HasExited) {
+      # Prozess fertig: Rest der Ausgabe bis EOF abholen. Die Wartezeit beginnt erst ab dem beobachteten Ende
+      # ($exitSeen), nicht ab der letzten Ausgabezeile. Haelt ein Enkelprozess die Pipe offen, geben wir nach
+      # 1 s Ruhe (seit Ende bzw. letzter Zeile) auf, spaetestens aber nach $drainCapSec Sekunden seit Ende.
+      if ($null -eq $exitSeen) { $exitSeen = $now }
+      $quietSince = if ($lastProgress -gt $exitSeen) { $lastProgress } else { $exitSeen }
+      if ($bothDone -or (($now - $quietSince).TotalSeconds -gt 1) -or (($now - $exitSeen).TotalSeconds -gt $drainCapSec)) { break }
+      if ($null -ne $deadline -and $now -gt $deadline) { break }   # Timeout gilt auch nach dem Prozessende
+    } elseif ($null -ne $deadline -and $now -gt $deadline) {
+      $timedOut = $true
+      try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+      try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+      break
+    }
+    if (-not $progress) { Start-Sleep -Milliseconds 25 }
+  }
+
+  $exit = -1
+  try {
+    [void]$p.WaitForExit(5000)
+    if (-not $timedOut -and $p.HasExited) { $exit = $p.ExitCode }
+  } catch { }
+  try { $p.Dispose() } catch { }
+  return @{ ExitCode = $exit; TimedOut = $timedOut; Output = $sb.ToString() }
+}
+
+# ---------------------------------------------------------------- Als normaler Benutzer ausfuehren
+
+function New-LimitedUserWrapperScript {
+  <# Baut den Text des kleinen Wrapper-Skripts, das die geplante Aufgabe ausfuehrt: startet das Programm, wartet und
+     schreibt den Exit-Code in -ExitCodeFile. Eigene Funktion, damit sie ohne Systemzustand testbar ist. #>
+  param(
+    [Parameter(Mandatory)][string]$FilePath,
+    [string]$Arguments = '',
+    [Parameter(Mandatory)][string]$ExitCodeFile
+  )
+  $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+  $lines = @(
+    "`$code = -1",
+    'try {',
+    ("  `$sp = @{{ FilePath = {0}; Wait = `$true; PassThru = `$true }}" -f (& $q $FilePath)),
+    $(if ($Arguments) { ("  `$sp.ArgumentList = {0}" -f (& $q $Arguments)) } else { '' }),
+    '  $code = (Start-Process @sp).ExitCode',
+    '} catch { $code = -1 }',
+    ("[System.IO.File]::WriteAllText({0}, [string]`$code)" -f (& $q $ExitCodeFile))
+  )
+  return ($lines -join "`r`n") + "`r`n"
+}
+
+function Invoke-AsLimitedUser {
+  <# Fuehrt ein Programm als der angemeldete (nicht erhoehte) Benutzer aus: einmalige geplante Aufgabe mit
+     LogonType Interactive und RunLevel Limited. Der Exit-Code kommt ueber eine Datei im Temp-Ordner zurueck.
+     Die Aufgabe wird immer wieder entfernt. Rueckgabe: @{ ExitCode; TimedOut } (bei Fehlern zusaetzlich Error). #>
+  param(
+    [Parameter(Mandatory)][string]$FilePath,
+    [string]$Arguments = '',
+    [int]$TimeoutSec = 600
+  )
+  $user = $null
+  try { $user = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
+  if ([string]::IsNullOrEmpty($user)) {
+    return @{ ExitCode = -1; TimedOut = $false; Error = 'Kein angemeldeter Benutzer gefunden' }
+  }
+
+  $id = [guid]::NewGuid().ToString('N')
+  $dir = Join-Path (Join-Path $env:TEMP 'ReinstallScript') ('limited-' + $id)
+  $wrapper = Join-Path $dir 'run.ps1'
+  $exitFile = Join-Path $dir 'exitcode.txt'
+  $taskName = 'ReinstallScript-' + $id
+  $registered = $false
+  $result = $null
+  try {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # Der eingeschraenkte Benutzer muss Wrapper lesen und Exit-Code schreiben koennen (Temp gehoert evtl. einem anderen Admin)
+    try { & icacls.exe $dir /grant ('{0}:(OI)(CI)M' -f $user) 2>&1 | Out-Null } catch { }
+    $script = New-LimitedUserWrapperScript -FilePath $FilePath -Arguments $Arguments -ExitCodeFile $exitFile
+    [System.IO.File]::WriteAllText($wrapper, $script, (New-Object System.Text.UTF8Encoding $true))
+
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $wrapper)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    $registered = $true
+    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $notRunningSince = $null
+    while ($null -eq $result) {
+      if (Test-Path -LiteralPath $exitFile) {
+        $txt = $null
+        try { $txt = (Get-Content -LiteralPath $exitFile -Raw -ErrorAction Stop).Trim() } catch { }
+        $n = 0
+        if ($txt -and [int]::TryParse($txt, [ref]$n)) { $result = @{ ExitCode = $n; TimedOut = $false }; break }
+      }
+      $now = [DateTime]::UtcNow
+      if ($now -gt $deadline) {
+        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
+        # Prozessbaum des Wrappers sicherheitshalber ebenfalls beenden
+        try {
+          Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*$id*" } |
+            ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+        } catch { }
+        $result = @{ ExitCode = -1; TimedOut = $true }
+        break
+      }
+      # Aufgabe laeuft nicht mehr, aber es gibt keinen Exit-Code -> Wrapper ist gestorben
+      $state = $null
+      try { $state = (Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State } catch { }
+      if ($state -eq 'Running' -or $state -eq 'Queued') { $notRunningSince = $null }
+      elseif ($null -eq $notRunningSince) { $notRunningSince = $now }
+      elseif (($now - $notRunningSince).TotalSeconds -gt 10 -and -not (Test-Path -LiteralPath $exitFile)) {
+        $result = @{ ExitCode = -1; TimedOut = $false; Error = 'Aufgabe beendet, aber kein Exit-Code geschrieben' }
+        break
+      }
+      Start-Sleep -Milliseconds 500
+    }
+  } catch {
+    $result = @{ ExitCode = -1; TimedOut = $false; Error = $_.Exception.Message }
+  } finally {
+    if ($registered) { try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { } }
+    try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+  }
+  return $result
+}
