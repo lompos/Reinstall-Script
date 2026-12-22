@@ -52,6 +52,33 @@ function Invoke-TestProcess {
   return @{ ExitCode = $code; TimedOut = (-not $done); Output = ([string]$out.Result + [string]$err.Result) }
 }
 
+# ------------------------------------------------------------------ Phase 0 (alle Schritte durch Attrappen ersetzt)
+
+function Set-PhaseTestContext {
+  # Anzeige-Kontext wie in Invoke-InstallRun, im Klartext-Modus
+  param([DateTime]$StartTime = (Get-Date))
+  $Script:InstallCtx = @{
+    PrereqRows = (New-Object System.Collections.ArrayList); Plain = $true; DryRun = $true; Phase = 'Voraussetzungen'
+    StartTime = $StartTime; RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+  }
+}
+
+Describe 'Invoke-Phase0: Startzeit nach dem Stellen der Uhr' {
+  foreach ($f in 'Test-SystemRequirements', 'Test-FreeSpace', 'Test-InternetConnection', 'Sync-SystemTime', 'Test-PendingReboot', 'Test-Helpers') {
+    Mock $f { New-PrereqItem -Name 'Test' -Status 'Erfolgreich' }
+  }
+  Mock Initialize-Winget { @{ Path = 'C:\w.exe'; Version = [version]'1.30'; Item = (New-PrereqItem -Name 'winget' -Status 'Erfolgreich') } }
+  Mock Write-Host { }
+  It 'nimmt die neue Uhrzeit (sonst beendet Strg+C die eigenen Prozesse nicht und die Laufzeit stimmt nicht)' {
+    $s = New-TestItems -Lines @('Foo.Bar')
+    $s.StartTime = (Get-Date).AddHours(2)   # die Uhr ging beim Start zwei Stunden vor
+    Set-PhaseTestContext -StartTime $s.StartTime
+    (Invoke-Phase0 -State $s -Programs @() -DryRun $true -IsAdmin $true).Abort | Should BeNullOrEmpty
+    ($s.StartTime -le (Get-Date)) | Should Be $true
+    ($Script:InstallCtx.StartTime -le (Get-Date)) | Should Be $true
+  }
+}
+
 # ------------------------------------------------------------------ Parameter
 
 Describe 'Resolve-ListFilePath' {

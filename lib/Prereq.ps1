@@ -11,6 +11,7 @@
 
 $script:PQ_MinBuild        = 17763   # Windows 10 1809 - frueher laeuft winget nicht
 $script:PQ_WindowsAppsDir  = ''      # wird bei Bedarf aus $env:LOCALAPPDATA berechnet
+$script:PQ_MinUtcTime      = [DateTime]'2026-12-01'   # frueher kann es nicht sein: darauf wird die Uhr nie gestellt
 
 # Laufzeiten, die in der Liste selbst erkannt werden (Praefix-/Teilmuster auf die winget-ID)
 $script:PQ_RuntimePatterns = @(
@@ -218,18 +219,23 @@ function Test-FreeSpace {
 }
 
 function Test-InternetConnection {
-  param([int]$TimeoutSec = 10)
+  <# Ohne Internet bricht der ganze Lauf ab, deshalb mehrere Durchgaenge mit Pause: Kurz nach dem Anmelden ist das WLAN oft
+     noch nicht verbunden. #>
+  param([int]$TimeoutSec = 10, [int]$Rounds = 3, [int]$PauseSec = 5)
   $urls = @('https://www.google.com/generate_204', 'https://www.microsoft.com')
-  foreach ($u in $urls) {
-    $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
-    if ($r -and $r.Ok) {
-      $msg = 'Verbindung ok'
-      if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }
-      $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message $msg
-      Write-Log -Message ('Prereq Internet: {0} ({1}) {2}' -f $msg, $u, $r.Error)
-      return $item
+  for ($round = 1; $round -le $Rounds; $round++) {
+    if ($round -gt 1) { Start-Sleep -Seconds $PauseSec }
+    foreach ($u in $urls) {
+      $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
+      if ($r -and $r.Ok) {
+        $msg = 'Verbindung ok'
+        if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }
+        $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message $msg
+        Write-Log -Message ('Prereq Internet: {0} ({1}) {2}' -f $msg, $u, $r.Error)
+        return $item
+      }
+      Write-Log -Message ('Prereq Internet: {0} nicht erreichbar ({1})' -f $u, $(if ($r) { $r.Error } else { '?' })) -Level Warn
     }
-    Write-Log -Message ('Prereq Internet: {0} nicht erreichbar ({1})' -f $u, $(if ($r) { $r.Error } else { '?' })) -Level Warn
   }
   $item = New-PrereqItem -Name 'Internet' -Status 'Fehlgeschlagen' -Critical $true -Progress 100 -Message 'Keine Internetverbindung – Netzwerkkabel/WLAN prüfen, dann erneut starten'
   Write-Log -Message 'Prereq Internet: keine Verbindung' -Level Error
@@ -247,9 +253,16 @@ function Enable-Tls12 {
   }
 }
 
+function Set-SystemUtcTime {
+  # Stellt die Windows-Uhr (braucht Administratorrechte). Eigene Funktion, damit Tests sie ersetzen koennen.
+  param([Parameter(Mandatory)][DateTime]$UtcTime)
+  Set-Date -Date $UtcTime.ToLocalTime() -ErrorAction Stop | Out-Null
+}
+
 function Sync-SystemTime {
   <# Vergleicht die lokale UTC-Zeit mit dem HTTP-Date-Header von www.microsoft.com. Abweichung > 5 min: w32time starten,
-     w32tm konfigurieren + resync, danach erneut vergleichen. Im DryRun nur melden. #>
+     w32tm konfigurieren + resync, danach erneut vergleichen. Bewirkt der Zeitdienst nichts (NTP gesperrt oder mehr als seine
+     Hoechstkorrektur von 15 h), wird die Uhr nach dem Webserver gestellt. Im DryRun nur melden. #>
   param([switch]$DryRun, [int]$ToleranceMin = 5, [int]$TimeoutSec = 10)
   $name = 'Systemzeit'
   $remote = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
@@ -273,7 +286,7 @@ function Sync-SystemTime {
   Write-Log -Message ('Prereq {0}: Abweichung {1:N1} min, synchronisiere' -f $name, $diff) -Level Warn
   try { Start-Service -Name 'w32time' -ErrorAction Stop } catch { Write-Log -Message ('w32time-Start: {0}' -f $_.Exception.Message) -Level Warn }
   $w32tm = Join-Path $env:windir 'System32\w32tm.exe'
-  $r1 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/config /manualpeerlist:time.windows.com /syncfromflags:manual /update' -TimeoutSec 30
+  $r1 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/config /manualpeerlist:time.windows.com,0x9 /syncfromflags:manual /update' -TimeoutSec 30
   Write-Log -Message ('w32tm /config: Exit {0} {1}' -f $r1.ExitCode, ([string]$r1.Output).Trim())
   $r2 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/resync /force' -TimeoutSec 60
   Write-Log -Message ('w32tm /resync: Exit {0} {1}' -f $r2.ExitCode, ([string]$r2.Output).Trim())
@@ -281,6 +294,14 @@ function Sync-SystemTime {
   $remote2 = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
   if ($null -ne $remote2) {
     $diff2 = [math]::Abs(($remote2 - [DateTime]::UtcNow).TotalMinutes)
+    if ($diff2 -gt $ToleranceMin -and $remote2 -ge $script:PQ_MinUtcTime) {
+      try {
+        Set-SystemUtcTime -UtcTime $remote2
+        Write-Log -Message ('Prereq {0}: Zeitdienst ohne Wirkung, Uhr gestellt auf {1:yyyy-MM-dd HH:mm:ss} UTC' -f $name, $remote2)
+        $remote3 = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
+        if ($null -ne $remote3) { $diff2 = [math]::Abs(($remote3 - [DateTime]::UtcNow).TotalMinutes) }
+      } catch { Write-Log -Message ('Prereq {0}: Uhr nicht gestellt: {1}' -f $name, $_.Exception.Message) -Level Warn }
+    }
     if ($diff2 -le $ToleranceMin) {
       $item = New-PrereqItem -Name $name -Status 'Erfolgreich' -Progress 100 -Message ('Zeit synchronisiert (Abweichung war {0:N0} min)' -f $diff)
       Write-Log -Message ('Prereq {0}: {1}' -f $name, $item.Message)

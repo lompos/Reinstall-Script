@@ -177,7 +177,16 @@ Describe 'Test-InternetConnection' {
         (Test-InternetConnection -TimeoutSec 3).Status | Should Be 'Erfolgreich'
         Assert-MockCalled Invoke-HttpProbe -Exactly 2 -Scope It
     }
+    It 'kurzer Aussetzer (WLAN noch nicht verbunden): spaeterer Durchgang zaehlt' {
+        $global:PrereqTestCalls = 0
+        Mock Start-Sleep { }
+        Mock Invoke-HttpProbe { $global:PrereqTestCalls++; @{ Ok = ($global:PrereqTestCalls -gt 4); StatusCode = 200; Date = $null; Error = '' } }
+        (Test-InternetConnection -TimeoutSec 3).Status | Should Be 'Erfolgreich'
+        $global:PrereqTestCalls | Should Be 5
+        Remove-Variable PrereqTestCalls -Scope Global
+    }
     It 'kritisch, wenn beides scheitert' {
+        Mock Start-Sleep { }
         Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout' } }
         $i = Test-InternetConnection -TimeoutSec 3
         $i.Critical | Should Be $true
@@ -225,6 +234,7 @@ Describe 'Enable-Tls12' {
 }
 
 Describe 'Sync-SystemTime' {
+    Mock Set-SystemUtcTime { throw 'im Test wird die Uhr nie gestellt' }
     It 'ok bei kleiner Abweichung, ohne w32tm' {
         Mock Get-RemoteUtcTime { [DateTime]::UtcNow.AddSeconds(20) }
         Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }
@@ -258,6 +268,25 @@ Describe 'Sync-SystemTime' {
         $i.Critical | Should Be $false
         $i.Status | Should Be 'Manuell nötig'
     }
+    It 'stellt die Uhr selbst, wenn der Zeitdienst nichts bewirkt' {
+        $global:PrereqTestSet = $null
+        Mock Get-RemoteUtcTime { if ($global:PrereqTestSet) { [DateTime]::UtcNow } else { [DateTime]::UtcNow.AddDays(3) } }
+        Mock Start-Service { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = 'no time data was available' } }
+        Mock Set-SystemUtcTime { $global:PrereqTestSet = $UtcTime }
+        $i = Sync-SystemTime
+        $i.Status | Should Be 'Erfolgreich'
+        [math]::Abs(($global:PrereqTestSet - [DateTime]::UtcNow.AddDays(3)).TotalSeconds) | Should BeLessThan 30
+        Remove-Variable PrereqTestSet -Scope Global
+    }
+    It 'stellt die Uhr nie auf eine unglaubwuerdige Zeit (Server mit falscher Uhr)' {
+        Mock Get-RemoteUtcTime { [DateTime]'2001-01-01' }
+        Mock Start-Service { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $i = Sync-SystemTime
+        $i.Status | Should Be 'Manuell nötig'
+        Assert-MockCalled Set-SystemUtcTime -Exactly 0 -Scope It
+    }
     It 'Warnung, wenn die Abweichung bleibt' {
         Mock Get-RemoteUtcTime { [DateTime]::UtcNow.AddHours(2) }
         Mock Start-Service { }
@@ -265,6 +294,7 @@ Describe 'Sync-SystemTime' {
         $i = Sync-SystemTime
         $i.Critical | Should Be $false
         $i.Status | Should Be 'Manuell nötig'
+        Assert-MockCalled Set-SystemUtcTime -Exactly 1 -Scope It
     }
 }
 

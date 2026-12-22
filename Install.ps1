@@ -621,6 +621,8 @@ function Invoke-Phase0 {
   $it = Invoke-PrereqStep -State $State -Name 'Internet' -Action { Test-InternetConnection }
   if (Test-StopAfterPrereq $it $State $res) { return $res }
   $it = Invoke-PrereqStep -State $State -Name 'Systemzeit' -Action { Sync-SystemTime -DryRun:$DryRun }
+  # Die Uhr kann eben gestellt worden sein: Startzeit neu nehmen (Laufzeit-Anzeige; Stop-Engine beendet nur Juengeres)
+  $Script:InstallCtx.StartTime = $State.StartTime = Get-Date
   if (Test-StopAfterPrereq $it $State $res) { return $res }
   $it = Invoke-PrereqStep -State $State -Name 'Neustart' -Action { Test-PendingReboot }
   $res.RebootPending = (Test-RebootPendingItem -Item $it)
