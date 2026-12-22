@@ -248,7 +248,7 @@ function Set-InstallOutcome {
   if ($method -eq 'winget' -and [string]$Job.Kind -eq 'local' -and -not $pointless -and -not [bool]$Item.WingetInstallTried -and
       -not [string]::IsNullOrWhiteSpace([string]$Job.PackageId) -and -not $State.Cancel) {
     $Item.WingetInstallTried = $true
-    $fallback = New-InstallJob -Key ([string]$Item.Key) -Method 'winget' -Kind 'winget-install' -AsLimitedUser ([bool]$Job.AsLimitedUser) -PackageId ([string]$Job.PackageId)
+    $fallback = New-InstallJob -Key ([string]$Item.Key) -Method 'winget' -Kind 'winget-install' -AsLimitedUser ([bool]$Job.AsLimitedUser) -PackageId ([string]$Job.PackageId) -Scope ([string]$Job.Scope)
     $Item.Reason = $reason; $Item.Progress = 100; $Item.HandedOver = $true
     $Item.Message = '{0} - weiter mit winget install' -f $reason
     $Item.Status = 'Lädt herunter'   # bleibt beim Installations-Worker, bis der neue Job durch ist

@@ -975,7 +975,7 @@ Describe 'Set-InstallOutcome: scheiterndes winget-local versucht einmal winget i
     $tmp = $null; [void]$s.InstallQueue.TryDequeue([ref]$tmp)
     $s.Items['foo.bar'].Method = $Method
     $job = New-TestJob -Key 'foo.bar' -Command 'exit 0' -Method $Method -Kind $Kind
-    $job.AsLimitedUser = $true; $job.PackageId = 'Foo.Bar'
+    $job.AsLimitedUser = $true; $job.PackageId = 'Foo.Bar'; $job.Scope = 'machine'
     return @{ State = $s; Item = $s.Items['foo.bar']; Job = $job }
   }
 
@@ -989,6 +989,7 @@ Describe 'Set-InstallOutcome: scheiterndes winget-local versucht einmal winget i
     $q.Key | Should Be 'foo.bar'
     $q.PackageId | Should Be 'Foo.Bar'
     $q.AsLimitedUser | Should Be $true
+    $q.Scope | Should Be 'machine'
     $t.Item.WingetInstallTried | Should Be $true
     $t.Item.ChainIndex | Should Be 0
     $t.Item.HandedOver | Should Be $true

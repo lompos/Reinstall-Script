@@ -134,7 +134,8 @@ function Invoke-ProcessWithTimeout {
 
 function New-LimitedUserWrapperScript {
   <# Baut den Text des kleinen Wrapper-Skripts, das die geplante Aufgabe ausfuehrt: startet das Programm, wartet und
-     schreibt den Exit-Code in -ExitCodeFile. Eigene Funktion, damit sie ohne Systemzustand testbar ist. #>
+     schreibt den Exit-Code in -ExitCodeFile. Eigene Funktion, damit sie ohne Systemzustand testbar ist.
+     Kein Start-Process -Wait: das wartet auch auf das Programm, das der Installer am Ende startet (Discord, Riot Client). #>
   param(
     [Parameter(Mandatory)][string]$FilePath,
     [string]$Arguments = '',
@@ -144,9 +145,12 @@ function New-LimitedUserWrapperScript {
   $lines = @(
     "`$code = -1",
     'try {',
-    ("  `$sp = @{{ FilePath = {0}; Wait = `$true; PassThru = `$true }}" -f (& $q $FilePath)),
+    ("  `$sp = @{{ FilePath = {0}; PassThru = `$true }}" -f (& $q $FilePath)),
     $(if ($Arguments) { ("  `$sp.ArgumentList = {0}" -f (& $q $Arguments)) } else { '' }),
-    '  $code = (Start-Process @sp).ExitCode',
+    '  $p = Start-Process @sp',
+    '  $null = $p.Handle   # sonst fehlt spaeter der Exit-Code',
+    '  $p.WaitForExit()',
+    '  $code = $p.ExitCode',
     '} catch { $code = -1 }',
     ("[System.IO.File]::WriteAllText({0}, [string]`$code)" -f (& $q $ExitCodeFile))
   )

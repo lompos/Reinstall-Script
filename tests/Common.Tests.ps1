@@ -120,4 +120,17 @@ Describe 'New-LimitedUserWrapperScript (Invoke-AsLimitedUser, nur Skriptbau)' {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $w
     (Get-Content -LiteralPath $f -Raw).Trim() | Should Be '7'
   }
+  It 'wartet nur auf den Installer, nicht auf das Programm, das er am Ende startet (Discord, Riot Client)' {
+    $f = Join-Path $TestDrive 'code2.txt'
+    $s = New-LimitedUserWrapperScript -FilePath 'cmd.exe' -Arguments ('/c start "" /b waitfor.exe /T 15 ReinstallTest{0} & exit 5' -f $PID) -ExitCodeFile $f
+    $w = Join-Path $TestDrive 'wrap2.ps1'
+    [IO.File]::WriteAllText($w, $s, (New-Object Text.UTF8Encoding $true))
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $w) -WindowStyle Hidden -PassThru
+    while (-not (Test-Path -LiteralPath $f) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+    $sec = $sw.Elapsed.TotalSeconds
+    [void]$p.WaitForExit(20000)
+    (Get-Content -LiteralPath $f -Raw).Trim() | Should Be '5'
+    ($sec -lt 12) | Should Be $true
+  }
 }

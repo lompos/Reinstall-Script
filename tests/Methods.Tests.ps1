@@ -415,8 +415,125 @@ Describe 'Get-WingetSourceArgument (eine gestoerte Quelle darf die andere nicht 
   }
 }
 
+Describe 'Get-WingetPackageInfo (winget show)' {
+  $sha = 'f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48'
+  function Get-TestShowOutput {
+    param([string]$Type, [string[]]$After = @())
+    return (@('Found Foo [Foo.Bar]', 'Version: 1', 'Release Notes:', '  - type: exe', 'Installer:', ('  Installer Type: ' + $Type),
+        '  Installer Url: https://example.com/foo', ('  Installer SHA256: ' + $sha), '  Offline Distribution Supported: true') + $After) -join "`r`n"
+  }
+  It 'fragt nur lesend ab, mit fester Quelle und Bereich' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'inno') } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $true; $i.Type | Should Be 'inno'; $i.HasDependencies | Should Be $false
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly -ParameterFilter {
+      $Arguments -eq 'show --id Foo.Bar --exact --source winget --scope machine --accept-source-agreements --disable-interactivity'
+    }
+  }
+  It 'erkennt Zip-Pakete und Abhängigkeiten' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'nullsoft (zip)') } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').Type | Should Be 'nullsoft (zip)'
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'wix' @('  Dependencies: ', '    - Package Dependencies: ', '        Microsoft.VCRedist.2015+.x64')) } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').HasDependencies | Should Be $true
+  }
+  It 'versteht auch die Ausgabe auf Deutsch' {
+    $de = "Gefunden Foo [Foo.Bar]`r`nInstallationsprogramm:`r`n  Installertyp: burn`r`n  Installations-URL: https://example.com/a.exe`r`n  SHA256 des Installationsprogramms: $sha`r`n"
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = $de } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar'
+    $i.Applicable | Should Be $true; $i.Type | Should Be 'burn'
+  }
+  It 'kein passender Installer, unbekannte ID und Zeitüberschreitung' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "Found Foo [Foo.Bar]`r`nInstaller:`r`n  No applicable installer found; see logs for more details.`r`n" } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be 0
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = -1978335212; TimedOut = $false; Output = 'No package found matching input criteria.' } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be -1978335212
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = -1; TimedOut = $true; Output = '' } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').Applicable | Should Be $false
+  }
+}
+
+Describe 'Invoke-MethodDownload – winget: Installer für alle Benutzer, Zip, getarnte Installer' {
+  # winget nimmt ohne Vorgabe den Installer fuer den einzelnen Benutzer. Der laeuft ohne Adminrechte, und Git/IntelliJ
+  # oeffnen dann selbst eine Rechteabfrage - mitten im unbeaufsichtigten Lauf.
+  Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
+  $prog = [pscustomobject]@{ Key = 'foo.bar'; Name = 'Foo'; WingetId = 'Foo.Bar'; ChocoId = ''; Url = ''; Args = ''; Sha256 = '' }
+  $tools = @{ Winget = 'C:\w.exe'; WingetCanDownload = $true }
+  $seen = New-Object System.Collections.ArrayList
+  $yaml = @{ Lines = @() }
+  Mock Invoke-ProcessWithTimeout {
+    [void]$seen.Add($Arguments)
+    if ($yaml.FailMachine -and $Arguments -match '--scope machine') { return @{ ExitCode = 0x8A150010; TimedOut = $false; Output = '' } }
+    $dir = [regex]::Match($Arguments, '-d "([^"]+)"').Groups[1].Value
+    Set-Content (Join-Path $dir 'App.yaml') -Encoding UTF8 -Value $yaml.Lines
+    Set-Content (Join-Path $dir 'App.exe') -Value 'x'
+    @{ ExitCode = 0; TimedOut = $false; Output = '' }
+  }
+  function New-TestInfo { param([bool]$Applicable, [string]$Type, [bool]$Deps) @{ ExitCode = 0; Applicable = $Applicable; Type = $Type; HasDependencies = $Deps } }
+
+  It 'gibt es einen Installer für alle Benutzer, wird der geladen und als Admin gestartet' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: nullsoft', '  Scope: machine')
+    Mock Get-WingetPackageInfo { New-TestInfo ($Scope -eq 'machine') 'nullsoft' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $false; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 1; $seen[0] | Should Match '^download --id Foo\.Bar .* --scope machine$'
+  }
+  It 'sonst der für den Benutzer, ohne Adminrechte' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: nullsoft', '  Scope: user')
+    Mock Get-WingetPackageInfo { New-TestInfo ($Scope -ne 'machine') 'nullsoft' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $true
+    $seen.Count | Should Be 1; $seen[0] | Should Not Match '--scope'
+  }
+  It 'Store-Pakete (MSIX) werden nicht für alle Benutzer eingerichtet' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: msix')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'msix' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 1; $seen[0] | Should Not Match '--scope'
+  }
+  It 'passt der Installer doch nicht, ohne --scope noch einmal' {
+    $seen.Clear(); $yaml.FailMachine = $true; $yaml.Lines = @('Installers:', '- InstallerType: inno')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'inno' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $yaml.FailMachine = $false
+    $r.Ok | Should Be $true; $r.Job.Kind | Should Be 'local'; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 2; $seen[1] | Should Not Match '--scope'
+  }
+  It 'Zip-Pakete und Pakete mit Abhängigkeiten installiert winget selbst: nicht vorher schon laden' {
+    $seen.Clear()
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'nullsoft (zip)' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; $r.Job.Scope | Should Be 'machine'
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'portable (zip)' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; [string]$r.Job.Scope | Should Be ''
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'wix' $true }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 0
+  }
+  It 'Roblox: als "portable" eingetragener Installer wird ausgeführt statt nur abgelegt, und zwar als Benutzer' {
+    $seen.Clear(); $yaml.Lines = @('InstallerType: portable', 'InstallerSwitches:', '  Silent: -install -silent', 'Installers:', '- Architecture: x64',
+      '  InstallerUrl: https://setup.rbxcdn.com/version-4ea8e85481e34f46-RobloxPlayerInstaller.exe')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'portable' $false }
+    $rb = [pscustomobject]@{ Key = 'roblox.roblox'; Name = 'Roblox'; WingetId = 'Roblox.Roblox'; Args = '' }
+    $r = Invoke-MethodDownload -Program $rb -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.Arguments | Should Be '-install -silent'; $r.Job.AsLimitedUser | Should Be $true
+    [string]$r.Job.PackageId | Should Be ''   # kein Rueckfall auf "winget install": das meldet Erfolg, ohne Roblox zu installieren
+  }
+  It 'echte portable Programme installiert weiter winget' {
+    $m = @{ InstallerType = 'portable'; Silent = '/S'; InstallerUrl = 'https://example.com/tool.exe' }
+    Get-SilentInstallCommand -Manifest $m -InstallerPath 'C:\t\tool.exe' | Should BeNullOrEmpty
+    $m = @{ InstallerType = 'portable'; InstallerUrl = 'https://example.com/tool-setup.exe' }
+    Get-SilentInstallCommand -Manifest $m -InstallerPath 'C:\t\tool.exe' | Should BeNullOrEmpty
+  }
+}
+
 Describe 'Invoke-MethodDownload – winget' {
   Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
+  Mock Get-WingetPackageInfo { @{ ExitCode = 0; Applicable = $false; Type = ''; HasDependencies = $false } }
   $prog = [pscustomobject]@{ Key = 'foo.bar'; Name = 'Foo'; WingetId = 'Foo.Bar'; ChocoId = ''; Url = ''; Args = ''; Sha256 = '' }
 
   It 'winget zu alt -> winget install über die Warteschlange, kein Download' {
@@ -837,6 +954,15 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     $seen.Clear()
     (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'NotFound'
     $seen.Count | Should Be 2
+  }
+  It 'winget-install für alle Benutzer: --scope machine, passt das nicht, einmal ohne' {
+    $seen = New-Object System.Collections.ArrayList
+    Mock Invoke-ProcessWithTimeout { [void]$seen.Add($Arguments); @{ ExitCode = $(if ($Arguments -match '--scope') { 0x8A150010 } else { 0 }); TimedOut = $false; Output = '' } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false; Scope = 'machine' }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    $seen.Count | Should Be 2
+    $seen[0] | Should Match ' --disable-interactivity --scope machine$'
+    $seen[1] | Should Not Match '--scope'
   }
   It 'winget-install: Installer verweigert Administratorrechte -> genau einmal als normaler Benutzer' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0x8A150056; TimedOut = $false; Output = '' } }
