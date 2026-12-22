@@ -59,6 +59,7 @@ $Script:DirectSources = @{
 }
 
 $Script:WingetIdPattern   = '^[A-Za-z0-9][\w.+-]*$'
+$Script:StoreIdPattern    = '^(9[A-Z0-9]{11}|XP[A-Z0-9]{12})$'   # Produkt-IDs aus dem Microsoft Store (Quelle msstore)
 $Script:ChocoNamePattern  = '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
 # Aus diesen (oder Zahlen-/kurzen) Teilen wird nie ein choco-Paketname geraten
 $Script:ChocoGuessBlocklist = @('x64', 'x86', 'arm64', 'eu', 'na', 'lts', 'jdk', 'jre', 'sdk', 'cli', 'app', 'apps', 'client', 'launcher',
@@ -129,6 +130,14 @@ function Get-WingetVersion {
   $m = [regex]::Match([string]$r.Output, 'v?(\d+\.\d+(?:\.\d+){0,2})')
   if (-not $m.Success) { return $null }
   try { return [version]$m.Groups[1].Value } catch { return $null }
+}
+
+function Get-WingetSourceArgument {
+  <# '--source winget' bzw. '--source msstore' fuer Store-IDs. Ohne feste Quelle fragen "winget download" und "winget
+     install" alle Quellen ab und brechen ab, sobald EINE davon nicht antwortet (z. B. msstore: 0x80072EFD). #>
+  param([Parameter(Mandatory)][string]$PackageId)
+  if ($PackageId.Trim() -match $Script:StoreIdPattern) { return '--source msstore' }
+  return '--source winget'
 }
 
 function Test-WingetSupportsDownload {
@@ -730,7 +739,7 @@ function Invoke-WingetMethodDownload {
   }
 
   $dir = Initialize-MethodDir -WorkDir $WorkDir -Key $Key -Method 'winget'
-  $argLine = 'download --id {0} --exact -d "{1}" --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $id, $dir
+  $argLine = 'download --id {0} --exact {1} -d "{2}" --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $id, (Get-WingetSourceArgument -PackageId $id), $dir
   Write-Log -Message ("winget {0}" -f $argLine)
   $r = Invoke-ProcessWithTimeout -FilePath $winget -Arguments $argLine -TimeoutSec $TimeoutSec -OnOutputLine (New-LineProgressCallback -State $State -Key $Key)
   if ($r.TimedOut) { return New-DownloadResult -Ok $false -Reason 'Timeout beim Download (winget)' -Retry $true }
@@ -908,7 +917,7 @@ function Invoke-InstallJob {
       'winget-install' {
         $file = [string]$Tools.Winget
         if (-not $file) { return New-ExitInfo -Result 'Failed' -Retry $false -Reboot $false -Message 'winget ist nicht verfügbar' -ExitCode -1 }
-        $argLine = 'install --id {0} --exact --silent --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $Job.PackageId
+        $argLine = 'install --id {0} --exact {1} --silent --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $Job.PackageId, (Get-WingetSourceArgument -PackageId ([string]$Job.PackageId))
         if ($Job.AsLimitedUser) { $argLine += ' --scope user' }
       }
       'choco-install' {

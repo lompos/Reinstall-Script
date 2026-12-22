@@ -380,6 +380,17 @@ Describe 'Test-ChocoPackageExists' {
   }
 }
 
+Describe 'Get-WingetSourceArgument (eine gestoerte Quelle darf die andere nicht mitreissen)' {
+  It 'normale Paket-ID -> Quelle winget' {
+    Get-WingetSourceArgument -PackageId '7zip.7zip' | Should Be '--source winget'
+    Get-WingetSourceArgument -PackageId 'Microsoft.VCRedist.2015+.x64' | Should Be '--source winget'
+  }
+  It 'Store-ID (12 Zeichen mit 9 oder 14 Zeichen mit XP) -> Quelle msstore' {
+    Get-WingetSourceArgument -PackageId '9NKSQGP7F2NH' | Should Be '--source msstore'
+    Get-WingetSourceArgument -PackageId 'XP89DCGQ3K6VLD' | Should Be '--source msstore'
+  }
+}
+
 Describe 'Invoke-MethodDownload – winget' {
   Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
   $prog = [pscustomobject]@{ Key = 'foo.bar'; Name = 'Foo'; WingetId = 'Foo.Bar'; ChocoId = ''; Url = ''; Args = ''; Sha256 = '' }
@@ -438,7 +449,7 @@ Describe 'Invoke-MethodDownload – winget' {
     $probe.Progress | Should Be 25
     $state.Items['foo.bar'].Progress | Should Be 100
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -ParameterFilter {
-      $FilePath -eq 'C:\w.exe' -and $Arguments -like 'download --id Foo.Bar --exact -d "*" --accept-source-agreements --accept-package-agreements --disable-interactivity'
+      $FilePath -eq 'C:\w.exe' -and $Arguments -like 'download --id Foo.Bar --exact --source winget -d "*" --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
   }
   It 'Download ok, aber zip -> winget install' {
@@ -781,7 +792,7 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     $r = Invoke-InstallJob -Job @{ Key = 'foo.bar'; Method = 'winget'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false } -Tools $tools -TimeoutSec 60
     $r.Result | Should Be 'AlreadyInstalled'
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -ParameterFilter {
-      $FilePath -eq 'C:\w.exe' -and $Arguments -eq 'install --id Foo.Bar --exact --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
+      $FilePath -eq 'C:\w.exe' -and $Arguments -eq 'install --id Foo.Bar --exact --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
   }
   It 'winget-install als Benutzer: --scope user über Invoke-AsLimitedUser' {
@@ -789,7 +800,7 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     Mock Invoke-ProcessWithTimeout { throw 'falscher Weg' }
     $r = Invoke-InstallJob -Job @{ Key = 'spotify.spotify'; Kind = 'winget-install'; PackageId = 'Spotify.Spotify'; AsLimitedUser = $true } -Tools $tools -TimeoutSec 60
     $r.Result | Should Be 'Success'
-    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Spotify.Spotify --exact --silent * --scope user' }
+    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Spotify.Spotify --exact --source winget --silent * --scope user' }
   }
   It 'choco-install: exaktes Kommando' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
