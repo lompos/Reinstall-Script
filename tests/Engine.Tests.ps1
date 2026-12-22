@@ -194,6 +194,25 @@ function Invoke-MethodDownload {
 }
 '@
 
+# Echte Worker, nur Laden und Installieren sind Attrappen. Schluessel 'selbst.*': winget install (laedt selbst), sonst lokaler Installer
+$script:FakeSlots = @'
+function Test-InstallerBusy { param($Ignore) $null }
+function Invoke-MethodDownload {
+  param($Program, $Method, $Tools, $WorkDir, $State)
+  $State.Trace.Enqueue('dstart|' + $Program.Key + '|')
+  Start-Sleep -Milliseconds 700
+  $State.Trace.Enqueue('dend|' + $Program.Key + '|')
+  $kind = 'local'
+  if ($Program.Key -like 'selbst.*') { $kind = 'winget-install' }
+  return @{ Ok = $true; Reason = ''; Retry = $false; Job = @{ Key = $Program.Key; Method = $Method; Kind = $kind; PackageId = $Program.Key } }
+}
+function Invoke-InstallJob {
+  param($Job, $Tools, $TimeoutSec)
+  Start-Sleep -Milliseconds 1500
+  return [pscustomobject]@{ Result = 'Success'; Retry = $false; Reboot = $false; Message = 'Erfolgreich'; ExitCode = 0 }
+}
+'@
+
 $script:FakeDeadInstaller = $script:FakeEnqueue + @'
 
 function Invoke-InstallWorker { param($State) throw 'Installations-Worker kaputt' }
@@ -1127,6 +1146,24 @@ Describe 'Invoke-Batch' {
     }
     $max | Should Be 2
     @(Get-TraceEvents $s | Where-Object { $_.Kind -eq 'pstart' }).Count | Should Be 5
+  }
+  It 'zählt winget install (lädt selbst) bei der Höchstzahl gleichzeitiger Downloads mit' {
+    $s = New-TestState -Lines @('Selbst.A', 'Selbst.B', 'Selbst.C', 'Selbst.D') -Options @{ LibDir = (New-FakeLibDir $script:FakeSlots) }
+    Invoke-Batch -State $s -Keys @($s.Items.Keys) -MaxParallel 2 -Render {}
+    $cur = 0; $max = 0
+    foreach ($e in (Get-TraceEvents $s)) {
+      if (@('dstart', 'start') -contains $e.Kind) { $cur++; if ($cur -gt $max) { $max = $cur } }
+      elseif (@('dend', 'end') -contains $e.Kind) { $cur-- }
+    }
+    $max | Should Be 2
+    foreach ($k in @($s.Items.Keys)) { $s.Items[$k].Status | Should Be 'Erfolgreich' }
+  }
+  It 'ein lokaler Installer belegt keinen Download-Platz: das nächste Programm lädt schon während der Installation' {
+    $s = New-TestState -Lines @('Lokal.A', 'Lokal.B') -Options @{ LibDir = (New-FakeLibDir $script:FakeSlots) }
+    Invoke-Batch -State $s -Keys @($s.Items.Keys) -MaxParallel 1 -Render {}
+    $order = @(Get-TraceEvents $s | ForEach-Object { $_.Kind + ':' + $_.Key })
+    ([Array]::IndexOf($order, 'dstart:lokal.b') -lt [Array]::IndexOf($order, 'end:lokal.a')) | Should Be $true
+    foreach ($k in @($s.Items.Keys)) { $s.Items[$k].Status | Should Be 'Erfolgreich' }
   }
   It 'NotFound ohne Retry im Installations-Worker -> nächste Methode über den Pool' {
     $lib = New-FakeLibDir $script:FakeFallback

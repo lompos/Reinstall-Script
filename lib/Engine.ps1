@@ -6,6 +6,7 @@
 # Ablauf: Invoke-Run -> Invoke-Batch (Hauptschleife alle 200 ms: Pool fuellen, Fertige einsammeln, Render, Strg+C)
 #   Download-Pool (max. MaxParallel):  Invoke-ProgramWorker  (Pruefe -> Methoden-Kette -> Download -> Job in InstallQueue)
 #   ein Installations-Runspace:        Invoke-InstallWorker  (Warteschlange seriell abarbeiten)
+#   State.DownloadSlots:               gemeinsame Hoechstzahl der Downloads - "winget install"/"choco install" laden selbst
 # Konfliktfreiheit: Downloads laufen parallel im Pool, Installationen - auch "winget install" und "choco install" -
 # ausschliesslich im einen Installations-Runspace, zusaetzlich wird vor jedem Installer der Windows-Installer-Mutex
 # geprueft (Test-InstallerBusy). So laufen nie zwei Installer gleichzeitig (kein Fehler 1618).
@@ -89,6 +90,7 @@ function New-SyncState {
       StartTime        = (Get-Date)
       Note             = ''
       BusyIgnored      = [string[]]@()   # Prozesse, auf die in diesem Batch schon vergeblich gewartet wurde
+      DownloadSlots    = $null           # SemaphoreSlim(MaxParallel), setzt Invoke-Batch
       Engine           = $null
       ChocoInitDone    = $false
     })
@@ -270,6 +272,25 @@ function Set-InstallOutcome {
   Set-EngineItemFailed -State $State -Item $Item -Reason $all -Retry ([bool]$Item.RetryAny)
 }
 
+# ---------------------------------------------------------------- Download-Plaetze
+
+function Enter-EngineDownloadSlot {
+  # Einen der MaxParallel Download-Plaetze belegen, notfalls darauf warten. $false nur bei Abbruch.
+  param($State, $Item)
+  if ($null -eq $State.DownloadSlots) { return $true }
+  $wait = 0
+  while (-not $State.Cancel) {
+    if ($State.DownloadSlots.Wait($wait)) { if ($wait) { $Item.Message = '' }; return $true }
+    if (-not $wait) { $wait = 200; $Item.Message = 'wartet auf freien Download-Platz' }
+  }
+  return $false
+}
+
+function Exit-EngineDownloadSlot {
+  param($State)
+  if ($null -ne $State.DownloadSlots) { [void]$State.DownloadSlots.Release() }
+}
+
 # ---------------------------------------------------------------- Download-Worker (im Pool)
 
 function Test-WingetPackageListed {
@@ -351,8 +372,10 @@ function Invoke-ProgramWorker {
       if ($State.Cancel) { return }
       $m = $chain[$i]
       $item.ChainIndex = $i; $item.Method = $m; $item.Progress = 0
+      if (-not (Enter-EngineDownloadSlot -State $State -Item $item)) { return }
       $item.Status = 'Lädt herunter'
-      $r = Invoke-MethodDownload -Program $prog -Method $m -Tools $State.Tools -WorkDir ([string]$State.Options.WorkDir) -State $State
+      try { $r = Invoke-MethodDownload -Program $prog -Method $m -Tools $State.Tools -WorkDir ([string]$State.Options.WorkDir) -State $State }
+      finally { Exit-EngineDownloadSlot -State $State }
       if ($State.Cancel) { return }
       if ($null -ne $r -and $r.Ok -and $null -ne $r.Job) {
         $job = [hashtable]$r.Job
@@ -465,10 +488,13 @@ function Invoke-QueuedInstall {
     }
     $timeout = [int](Get-EngineOption -State $State -Name 'InstallTimeoutSec' -Default 1200)
     $res = $null
+    $loadsItself = @('winget-install', 'choco-install') -contains [string]$Job.Kind
+    if ($loadsItself -and -not (Enter-EngineDownloadSlot -State $State -Item $item)) { return }
     Add-EngineTrace -State $State -Kind 'start' -Key $key
     try { $res = Invoke-InstallJob -Job $Job -Tools $State.Tools -TimeoutSec $timeout }
     finally {
       Add-EngineTrace -State $State -Kind 'end' -Key $key
+      if ($loadsItself) { Exit-EngineDownloadSlot -State $State }
       # Installer wird nicht mehr gebraucht - vor dem Ergebnis (danach koennte schon die naechste Methode laden)
       Remove-EngineItemDir -State $State -Key $key
     }
@@ -587,6 +613,7 @@ function Invoke-Batch {
   }
   $State.BatchDone = $false
   $State.BusyIgnored = [string[]]@()
+  $State.DownloadSlots = New-Object System.Threading.SemaphoreSlim($MaxParallel, $MaxParallel)
   $running = @{}
   $State.Engine = @{ Pool = $null; InstallPs = $null; InstallRs = $null; InstallHandle = $null; Running = $running }
   $libDir = [string]$State.Options.LibDir
