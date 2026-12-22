@@ -53,6 +53,10 @@ Describe 'Format-ToolOutput (Programmausgabe fürs Log)' {
     $out = "Updating source: winget...`r`n`r`n   - `r`n   \\ `r`n   | `r`n   / `r`n  $([char]0x2588)$([char]0x2588)$([char]0x2592)  60%`r`nDone`r`n"
     Format-ToolOutput -Text $out | Should Be 'Updating source: winget... | Done'
   }
+  It 'holt aus der Fehlerausgabe eines PowerShell-Unterprozesses (CLIXML) den Klartext' {
+    $out = "vorher`r`n#< CLIXML`r`n" + '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><I64 N="SourceId">1</I64></Obj><S S="Error">Add-AppxPackage : Fehler 0x80073CF1, &lt;Paket&gt; fehlt._x000D__x000A_</S><S S="Error">+ ~~~~_x000D__x000A_</S><S S="Error">Zeile 2_x000D__x000A_</S></Objs>'
+    Format-ToolOutput -Text $out | Should Be 'vorher | Add-AppxPackage : Fehler 0x80073CF1, <Paket> fehlt. | Zeile 2'
+  }
   It 'kommt mit leerer Ausgabe zurecht' {
     Format-ToolOutput -Text $null | Should Be ''
     Format-ToolOutput -Text "  `r`n" | Should Be ''

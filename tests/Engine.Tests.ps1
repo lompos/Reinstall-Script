@@ -1133,6 +1133,18 @@ Describe 'Set-InstallOutcome: scheiterndes winget-local versucht einmal winget i
     Assert-MockCalled Invoke-InstallJob -Scope It -Times 2 -Exactly
     Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly -ParameterFilter { $Job.Kind -eq 'winget-install' }
   }
+  It 'scheitert danach auch winget install, steht der Grund des ersten Installers mit in der Zusammenfassung' {
+    Mock Invoke-InstallJob {
+      if ($Job.Kind -eq 'local') { New-Result -Result 'Failed' -Retry $true -Message 'Installer meldet Fehler 1603' -ExitCode 1603 }
+      else { New-Result -Result 'Failed' -Retry $true -Message 'Installer ist gescheitert' -ExitCode -1978335226 }
+    }
+    $s = New-TestState -Lines @('Foo.Bar # Foo')
+    Set-Queued -State $s -Key 'foo.bar' -Chain @('winget') -Kind 'local'
+    $s.BatchDone = $true
+    Invoke-InstallWorker -State $s
+    $s.Items['foo.bar'].Status | Should Be 'Fehlgeschlagen'
+    $s.Items['foo.bar'].Reason | Should Be 'winget: Installer meldet Fehler 1603; winget: Installer ist gescheitert'
+  }
   It 'Installations-Worker: local und winget-install scheitern -> nächste Methode, winget-install nur einmal' {
     Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5 }
     $s = New-TestState -Lines @('Foo.Bar # Foo')

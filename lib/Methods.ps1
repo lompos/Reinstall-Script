@@ -112,6 +112,9 @@ foreach ($e in @(
     @(0x8A150011, 'Failed',           $true,  $false, 'Hash-Fehler beim Download'),
     @(1602,       'Cancelled',        $false, $false, 'Installation abgebrochen'),
     @(0x8A15010C, 'Cancelled',        $false, $false, 'Installation abgebrochen'),
+    @(1603,       'Failed',           $true,  $false, 'Installer meldet Fehler 1603'),
+    @(0x8A150006, 'Failed',           $true,  $false, 'Installer ist gescheitert'),
+    @(0x8A150001, 'Failed',           $true,  $false, 'Interner Fehler von winget'),
     @(0x8A150104, 'Failed',           $true,  $false, 'Eine Abhängigkeit fehlt'),
     @(0x8A150110, 'Failed',           $true,  $false, 'Abhängigkeiten ließen sich nicht installieren'),
     @(0x8A15002D, 'Failed',           $false, $false, 'Installer hat die Sicherheitsprüfung nicht bestanden'),
@@ -140,7 +143,11 @@ function Get-ExitCodeInfo {
   $code = [int]$ExitCode
   $e = $Script:ExitCodeTable[$code]
   if ($null -ne $e) { return New-ExitInfo -Result $e[1] -Retry $e[2] -Reboot $e[3] -Message $e[4] -ExitCode $code }
-  return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message ('Exit-Code {0} (0x{1})' -f $code, $code.ToString('X8')) -ExitCode $code
+  $hex = $code.ToString('X8')
+  $msg = 'Exit-Code {0} (0x{1})' -f $code, $hex
+  if ($hex -like '8019*') { $msg = 'Server meldet HTTP-Fehler {0}' -f ($code -band 0xFFFF) }
+  elseif ($hex -like 'C0*') { $msg = 'Installer ist abgestürzt (0x{0})' -f $hex }   # NTSTATUS, z. B. Zugriffsverletzung
+  return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message $msg -ExitCode $code
 }
 
 # ---------------------------------------------------------------- winget-Version

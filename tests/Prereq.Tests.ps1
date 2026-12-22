@@ -200,6 +200,16 @@ Describe 'Test-InternetConnection' {
     }
 }
 
+Describe 'Invoke-PowerShellScript' {
+    It 'Fehler aus dem Unterprozess: Exit 1, im Protokoll steht der Klartext' {
+        $r = Invoke-PowerShellScript -Script "'vorher'; throw 'Kaputt <hier>'" -TimeoutSec 60
+        $r.ExitCode | Should Be 1
+        $text = Format-ToolOutput $r.Output
+        $text | Should Match '^vorher \| Kaputt <hier>'
+        $text | Should Not Match 'CLIXML|<Objs|_x000'
+    }
+}
+
 Describe 'Invoke-HttpProbe' {
     It 'nicht aufloesbarer Host: Ok=false mit Fehlertext, kein Wurf' {
         $r = Invoke-HttpProbe -Url 'https://nonexistent.invalid/' -TimeoutSec 5

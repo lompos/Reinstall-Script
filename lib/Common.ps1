@@ -46,8 +46,14 @@ function Write-Log {
 }
 
 function Format-ToolOutput {
-  # Programmausgabe fuers Log: eine Zeile, ohne Leerzeilen und ohne die Zeichen, mit denen winget seinen Fortschritt malt
+  # Programmausgabe fuers Log: eine Zeile, ohne Leerzeilen und ohne die Zeichen, mit denen winget seinen Fortschritt malt.
+  # Fehler eines PowerShell-Unterprozesses kommen als XML (CLIXML): davon nur den Text.
   param([AllowNull()][AllowEmptyString()][string]$Text)
+  $Text = [regex]::Replace($Text, '(?s)#< CLIXML\s*<Objs .*?</Objs>', {
+      param($m)
+      $parts = foreach ($s in [regex]::Matches($m.Value, '(?s)<S S="Error">(.*?)</S>')) { $s.Groups[1].Value }
+      [Net.WebUtility]::HtmlDecode($parts -join '').Replace('_x000D__x000A_', "`n")
+    })
   return (@($Text -split '[\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '[\p{L}\p{N}]' -and $_ -notmatch '[\u2580-\u259F]' }) -join ' | ')
 }
 

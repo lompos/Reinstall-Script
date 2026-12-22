@@ -234,6 +234,7 @@ function Set-InstallOutcome {
   }
   $reason = $msg
   if ($method) { $reason = '{0}: {1}' -f $method, $msg }
+  $all = Add-EngineReason -Item $Item -Reason $reason
   $chain = [string[]]@()
   if ($null -ne $Item.Chain) { $chain = [string[]]@($Item.Chain) }
   $next = [int]$Item.ChainIndex + 1
@@ -256,7 +257,6 @@ function Set-InstallOutcome {
     $State.InstallQueue.Enqueue($fallback)
     return
   }
-  $all = Add-EngineReason -Item $Item -Reason $reason
   $final = ([int]$Item.Attempt -ge [int]$Item.MaxAttempts)
   # weiter mit der naechsten Methode: NotFound/Failed ohne Retry immer; im letzten Versuch auch wiederholbare Fehler
   # (es gibt keine Wiederholung mehr, also soll die Kette noch ausgeschoepft werden)

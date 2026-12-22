@@ -150,6 +150,15 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
     $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Be 'Exit-Code 5 (0x00000005)'
     (Get-ExitCodeInfo -1).Message | Should Be 'Exit-Code -1 (0xFFFFFFFF)'
   }
+  It 'gescheiterter oder abgestuerzter Installer, HTTP-Fehler: Klartext statt nacktem Code, weiter mit Retry' {
+    foreach ($p in @(
+        @(1603, 'Installer meldet Fehler 1603'), @(0x8A150006, 'Installer ist gescheitert'), @(0x8A150001, 'Interner Fehler von winget'),
+        @(-1073740791, 'Installer ist abgestürzt (0xC0000409)'), @(3221225477, 'Installer ist abgestürzt (0xC0000005)'),
+        @(0x80190193, 'Server meldet HTTP-Fehler 403'), @(0x801901F7, 'Server meldet HTTP-Fehler 503'))) {
+      $r = Get-ExitCodeInfo $p[0]
+      $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Be $p[1]
+    }
+  }
   It 'versteht auch die vorzeichenlose Schreibweise (2316632161 = 0x8A150061)' {
     (Get-ExitCodeInfo 2316632161).Result | Should Be 'AlreadyInstalled'
   }
