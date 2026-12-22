@@ -545,7 +545,9 @@ function Invoke-FileDownload {
     [System.IO.File]::Move($part, $Destination)
     $ok = $true
   } catch {
-    if (-not $reason) { $reason = 'Download fehlgeschlagen: ' + $_.Exception.Message }
+    $e = $_.Exception
+    while ($e -is [System.Management.Automation.MethodInvocationException] -and $null -ne $e.InnerException) { $e = $e.InnerException }
+    if (-not $reason) { $reason = 'Download fehlgeschlagen: ' + $e.Message }
   } finally {
     if ($null -ne $dst) { try { $dst.Dispose() } catch { } }
     if ($null -ne $src) { try { $src.Dispose() } catch { } }

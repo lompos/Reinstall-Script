@@ -113,9 +113,14 @@ function Invoke-HttpProbe {
     $req.KeepAlive = $false
     $req.AllowAutoRedirect = (-not $NoRedirect)
     $task = $req.GetResponseAsync()
-    if (-not $task.Wait($TimeoutSec * 1000)) {
-      try { $req.Abort() } catch { }
-      return @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout'; TlsError = $false }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $task.Wait(200)) {
+      $err = ''
+      if (Invoke-MainTick) { $err = 'Abgebrochen' } elseif ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $err = 'Timeout' }
+      if ($err) {
+        try { $req.Abort() } catch { }
+        return @{ Ok = $false; StatusCode = 0; Date = $null; Error = $err; TlsError = $false }
+      }
     }
     $resp = $task.Result
     return @{ Ok = $true; StatusCode = [int]$resp.StatusCode; Date = $resp.Headers['Date']; Error = ''; TlsError = $false }
@@ -224,9 +229,10 @@ function Test-InternetConnection {
   param([int]$TimeoutSec = 10, [int]$Rounds = 3, [int]$PauseSec = 5)
   $urls = @('https://www.google.com/generate_204', 'https://www.microsoft.com')
   for ($round = 1; $round -le $Rounds; $round++) {
-    if ($round -gt 1) { Start-Sleep -Seconds $PauseSec }
+    if ($round -gt 1) { [void](Wait-MainTick -Seconds $PauseSec) }
     foreach ($u in $urls) {
       $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
+      if ($r -and $r.Error -eq 'Abgebrochen') { return (New-PrereqItem -Name 'Internet' -Status 'Fehlgeschlagen' -Progress 100 -Message 'Abgebrochen') }
       if ($r -and $r.Ok) {
         $msg = 'Verbindung ok'
         if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }

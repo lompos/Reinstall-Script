@@ -55,6 +55,14 @@ function Format-Header {
   return $s
 }
 
+function Get-ShownStatus {
+  # Fertig geladen und in der Warteschlange (HandedOver): das Programm wartet. Intern bleibt es bei 'Lädt herunter', aber so
+  # sieht es in der Anzeige nach mehr Downloads gleichzeitig aus, als wirklich laufen.
+  param([Parameter(Mandatory)][hashtable]$Item)
+  if ($Item.HandedOver -and [string]$Item.Status -eq 'Lädt herunter') { return 'Wartend' }
+  return [string]$Item.Status
+}
+
 function Format-StatusRow {
   <# Eine Programmzeile, genau -Width Zeichen: Programm | Status | Balken | Methode | Versuch n/m [| Meldung] #>
   param([Parameter(Mandatory)][hashtable]$Item, [int]$Width)
@@ -64,7 +72,7 @@ function Format-StatusRow {
   if ($Item.MaxAttempts -and [int]$Item.MaxAttempts -gt 0) { $attempt = '{0}/{1}' -f [int]$Item.Attempt, [int]$Item.MaxAttempts }
   $bar = Format-ProgressBar -Percent $progress -Width ($Script:ColBar - 7)   # '[' + w + '] ' + 3 Ziffern + '%' = w + 7
   $row = (Format-FixedWidth ([string]$Item.Name) $Script:ColName) + ' ' +
-         (Format-FixedWidth ([string]$Item.Status) $Script:ColStatus) + ' ' +
+         (Format-FixedWidth (Get-ShownStatus -Item $Item) $Script:ColStatus) + ' ' +
          (Format-FixedWidth $bar $Script:ColBar) + ' ' +
          (Format-FixedWidth ([string]$Item.Method) $Script:ColMethod) + ' ' +
          (Format-FixedWidth $attempt $Script:ColAttempt)
@@ -107,7 +115,7 @@ function Select-VisibleRows {
   $slots = $MaxRows - 1
   if ($slots -le 0) { return @{ Rows = @(); Hidden = $n } }
 
-  $ranked = for ($i = 0; $i -lt $n; $i++) { [pscustomobject]@{ Index = $i; Prio = (Get-StatusPriority -Status ([string]$items[$i].Status)) } }
+  $ranked = for ($i = 0; $i -lt $n; $i++) { [pscustomobject]@{ Index = $i; Prio = (Get-StatusPriority -Status (Get-ShownStatus -Item $items[$i])) } }
   $chosen = @($ranked | Sort-Object Prio, Index | Select-Object -First $slots | ForEach-Object { $_.Index } | Sort-Object)
   $rows = @(foreach ($i in $chosen) { $items[$i] })
   return @{ Rows = $rows; Hidden = ($n - $rows.Count) }
@@ -149,7 +157,7 @@ function Get-ScreenLines {
   & $add $head ([ConsoleColor]::DarkGray)
 
   $sel = Select-VisibleRows -Items $Items -MaxRows ($maxLines - $lines.Count)
-  foreach ($r in $sel.Rows) { & $add (Format-StatusRow -Item $r -Width $Width) (Get-StatusColor -Status ([string]$r.Status)) }
+  foreach ($r in $sel.Rows) { & $add (Format-StatusRow -Item $r -Width $Width) (Get-StatusColor -Status (Get-ShownStatus -Item $r)) }
   if ($sel.Hidden -gt 0) { & $add ('… {0} weitere' -f $sel.Hidden) ([ConsoleColor]::Gray) }
 
   if ($lines.Count -gt $maxLines) { return @($lines.GetRange(0, $maxLines).ToArray()) }

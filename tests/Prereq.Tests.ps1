@@ -179,14 +179,14 @@ Describe 'Test-InternetConnection' {
     }
     It 'kurzer Aussetzer (WLAN noch nicht verbunden): spaeterer Durchgang zaehlt' {
         $global:PrereqTestCalls = 0
-        Mock Start-Sleep { }
+        Mock Wait-MainTick { $false }
         Mock Invoke-HttpProbe { $global:PrereqTestCalls++; @{ Ok = ($global:PrereqTestCalls -gt 4); StatusCode = 200; Date = $null; Error = '' } }
         (Test-InternetConnection -TimeoutSec 3).Status | Should Be 'Erfolgreich'
         $global:PrereqTestCalls | Should Be 5
         Remove-Variable PrereqTestCalls -Scope Global
     }
     It 'kritisch, wenn beides scheitert' {
-        Mock Start-Sleep { }
+        Mock Wait-MainTick { $false }
         Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout' } }
         $i = Test-InternetConnection -TimeoutSec 3
         $i.Critical | Should Be $true
@@ -219,6 +219,32 @@ Describe 'Invoke-HttpProbe' {
             $r.Error | Should Be 'Timeout'
             ($sw.Elapsed.TotalSeconds -lt 5) | Should Be $true
         } finally { $l.Stop(); $l.Close() }
+    }
+    It 'haengender Server: die Anzeige laeuft weiter, Strg+C wirkt sofort' {
+        $port = 49000 + (Get-Random -Maximum 900)
+        $l = New-Object System.Net.HttpListener
+        $l.Prefixes.Add("http://localhost:$port/")
+        $l.Start()
+        $script:ticks = 0
+        $Script:MainTick = { $script:ticks++; $script:ticks -ge 3 }
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = Invoke-HttpProbe -Url "http://localhost:$port/" -TimeoutSec 8
+            $r.Ok | Should Be $false
+            $r.Error | Should Be 'Abgebrochen'
+            $script:ticks | Should Be 3
+            ($sw.Elapsed.TotalSeconds -lt 4) | Should Be $true
+        } finally { $Script:MainTick = $null; $l.Stop(); $l.Close() }
+    }
+}
+
+Describe 'Strg+C waehrend der Internetpruefung' {
+    Mock Invoke-HttpProbe { @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Abgebrochen'; TlsError = $false } }
+    It 'hoert sofort auf und behauptet nicht, es gebe kein Internet' {
+        $i = Test-InternetConnection
+        $i.Message | Should Be 'Abgebrochen'
+        $i.Critical | Should Be $false
+        Assert-MockCalled Invoke-HttpProbe -Exactly 1 -Scope It
     }
 }
 

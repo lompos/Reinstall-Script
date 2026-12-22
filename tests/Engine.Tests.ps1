@@ -376,6 +376,7 @@ Describe 'Invoke-ProgramWorker' {
       $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
       Invoke-ProgramWorker -State $s -Key 'foo.bar'
       $s.Items['foo.bar'].Message | Should Be 'wartet auf Installation'
+      $s.Items['foo.bar'].Progress | Should Be 0
     }
   }
   Context 'Download einer Methode scheitert -> nächste Methode' {
@@ -1265,6 +1266,7 @@ Describe 'Invoke-Batch' {
 
 Describe 'Invoke-Run Wiederholungen' {
   Mock Get-InstalledInventory {
+    $global:NoteBeimInventar = [string]$State.Note
     $w = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     [void]$w.Add('Meanwhile.Vier')
     [pscustomobject]@{ WingetIds = $w; ArpNames = [string[]]@(); AppxNames = [string[]]@(); ChocoIds = (New-Object 'System.Collections.Generic.HashSet[string]') }
@@ -1292,6 +1294,8 @@ Describe 'Invoke-Run Wiederholungen' {
     @($calls | Where-Object { $_.Key -eq 'meanwhile.vier' }).Count | Should Be 1
     @($calls | Where-Object { $_.Key -eq 'noretry.zwei' }).Count | Should Be 1
     @($notes | Where-Object { $_ -match 'Wiederholung' }).Count | Should BeGreaterThan 0
+    $global:NoteBeimInventar | Should Be 'prüfe, was inzwischen installiert ist'   # dauert mit winget bis zu einer Minute
+    Remove-Variable NoteBeimInventar -Scope Global
     $s.Note | Should BeNullOrEmpty
     Assert-MockCalled Get-InstalledInventory -Scope It -Times 2 -Exactly
   }
@@ -1346,6 +1350,33 @@ Describe 'Remove-EngineItemDir' {
   It 'wirft nie, auch wenn WorkDir fehlt' {
     $s = New-TestState
     { Remove-EngineItemDir -State $s -Key 'gibt.es.nicht' } | Should Not Throw
+  }
+}
+
+Describe 'Remove-OldWorkDirs (Reste eines abgewürgten Laufs)' {
+  $root = Join-Path $TestDrive 'ReinstallScript'
+  function New-Rest {
+    foreach ($n in '20261222_101010', ('limited-' + 'a' * 32), ('prereq-' + 'b' * 32), 'Fotos') {
+      New-Item -ItemType Directory -Path (Join-Path $root "$n\foo\winget") -Force | Out-Null
+      [IO.File]::WriteAllText((Join-Path $root "$n\foo\winget\setup.exe"), 'x')
+    }
+  }
+  Context 'es installiert gerade nichts' {
+    Mock Test-InstallerBusy { $null }
+    It 'löscht die alten Arbeitsordner und sonst nichts' {
+      New-Rest
+      Remove-OldWorkDirs -Root $root
+      @(Get-ChildItem -LiteralPath $root | ForEach-Object { $_.Name }) -join ',' | Should Be 'Fotos'
+    }
+    It 'kommt ohne Ordner zurecht' { { Remove-OldWorkDirs -Root (Join-Path $TestDrive 'gibt es nicht') } | Should Not Throw }
+  }
+  Context 'ein Installer des alten Laufs arbeitet noch' {
+    Mock Test-InstallerBusy { 'setup' }
+    It 'lässt alles liegen, der Installer kann aus dem Ordner laufen' {
+      New-Rest
+      Remove-OldWorkDirs -Root $root
+      @(Get-ChildItem -LiteralPath $root).Count | Should Be 4
+    }
   }
 }
 

@@ -127,6 +127,19 @@ Describe 'Invoke-ProcessWithTimeout' {
 Describe 'Invoke-MainTick (Lebenszeichen und Strg+C während langer Schritte im Hauptthread)' {
   AfterEach { $Script:MainTick = $null }
   It 'nichts gesetzt: $false' { Invoke-MainTick | Should Be $false }
+  It 'Wait-MainTick: Pause mit laufender Anzeige, Strg+C beendet sie' {
+    $script:n = 0
+    $Script:MainTick = { $script:n++; $false }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Wait-MainTick -Seconds 1 | Should Be $false
+    ($sw.Elapsed.TotalSeconds -ge 1 -and $sw.Elapsed.TotalSeconds -lt 3) | Should Be $true
+    $script:n | Should BeGreaterThan 2
+    $Script:MainTick = { $true }
+    Start-Sleep -Milliseconds 250
+    $sw.Restart()
+    Wait-MainTick -Seconds 5 | Should Be $true
+    ($sw.Elapsed.TotalSeconds -lt 2) | Should Be $true
+  }
   It 'läuft während eines Prozesses, höchstens alle 200 ms' {
     $script:n = 0
     $Script:MainTick = { $script:n++; $false }

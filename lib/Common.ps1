@@ -64,6 +64,17 @@ function Invoke-MainTick {
   try { return [bool](& $Script:MainTick) } catch { return $false }
 }
 
+function Wait-MainTick {
+  # Pause im Hauptthread, waehrend der die Anzeige weiterlaeuft. $true = abbrechen (Strg+C).
+  param([int]$Seconds)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+    if (Invoke-MainTick) { return $true }
+    Start-Sleep -Milliseconds 100
+  }
+  return $false
+}
+
 function Invoke-ProcessWithTimeout {
   <# Startet einen Prozess, liest stdout+stderr zeilenweise (optional an -OnOutputLine) und beendet bei Timeout
      den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout. -OnTick wird etwa jede Sekunde aufgerufen;

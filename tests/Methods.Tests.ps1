@@ -364,6 +364,8 @@ Describe 'Invoke-FileDownload' {
   It 'Fehler beim Verbinden: Ok=$false, keine .part-Datei' {
     $d = Join-Path $TestDrive 'y.exe'
     $r = Invoke-FileDownload -Url 'https://host.invalid/y.exe' -Destination $d -TimeoutSec 10
+    $r.Reason | Should Match '^Download fehlgeschlagen: .*host\.invalid'
+    $r.Reason | Should Not Match 'GetResponse'   # nicht 'Ausnahme beim Aufrufen von "GetResponse" mit ...'
     $r.Ok | Should Be $false
     Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
   }

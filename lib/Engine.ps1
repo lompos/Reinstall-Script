@@ -396,8 +396,9 @@ function Invoke-ProgramWorker {
         $job = [hashtable]$r.Job
         $job['Key'] = $Key
         if (-not $job['Method']) { $job['Method'] = $m }
-        $item.Progress = 100; $item.HandedOver = $true
-        $item.Message = $(if ([string]$job['Kind'] -eq 'local') { 'geladen, wartet auf Installation' } else { 'wartet auf Installation' })
+        $item.HandedOver = $true
+        if ([string]$job['Kind'] -eq 'local') { $item.Progress = 100; $item.Message = 'geladen, wartet auf Installation' }
+        else { $item.Progress = 0; $item.Message = 'wartet auf Installation' }   # winget/choco laedt erst beim Installieren
         $State.InstallQueue.Enqueue($job)   # ab hier gehoert das Item dem Installations-Worker
         Write-Log -Message ('{0}: geladen via {1} ({2}) - in der Warteschlange' -f $Key, $m, $job['Kind'])
         return
@@ -799,8 +800,10 @@ function Invoke-Run {
       break
     }
     $inv = $null
+    $State.Note = 'prüfe, was inzwischen installiert ist'
     try { $inv = Get-InstalledInventory -WingetPath ([string]$State.Tools.Winget) -ChocoPath ([string]$State.Tools.Choco) }
     catch { Write-Log -Level Warn -Message ('Inventar vor der Wiederholung: ' + $_.Exception.Message) }
+    $State.Note = ''
     $next = New-Object System.Collections.Generic.List[string]
     foreach ($k in $retry) {
       $it = $State.Items[$k]
@@ -934,6 +937,22 @@ function Remove-EngineWorkDir {
     Start-Sleep -Milliseconds 500
   }
   Write-Log -Message ('WorkDir aufgeräumt: {0}' -f $path)
+}
+
+function Remove-OldWorkDirs {
+  <# Reste eines abgewuergten Laufs (Fenster geschlossen, Neustart mittendrin) loeschen, geladene Installer sind oft mehrere GB
+     gross. Nur aufrufen, solange die Einzelinstanz-Sperre gehalten wird. Installiert gerade etwas, bleibt alles liegen: Der
+     Installer kann aus so einem Ordner laufen. Wirft nie. #>
+  param([string]$Root = (Join-Path $env:TEMP 'ReinstallScript'))
+  try {
+    $old = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(\d{8}_\d{6}|(limited|prereq)-[0-9a-f]{32})$' })
+    if ($old.Count -eq 0 -or (Test-InstallerBusy)) { return }
+    foreach ($d in $old) {
+      Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      Write-Log -Message ('Rest eines früheren Laufs gelöscht: {0}' -f $d.FullName)
+    }
+  } catch { Write-Log -Level Warn -Message ('Reste früherer Läufe: ' + $_.Exception.Message) }
 }
 
 function Stop-Engine {

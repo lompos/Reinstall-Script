@@ -48,6 +48,19 @@ Describe 'Format-StatusRow' {
   }
 }
 
+Describe 'Geladen und in der Warteschlange: wartet, lädt nicht mehr' {
+  $wait = @{ Name = 'Foo'; Status = 'Lädt herunter'; HandedOver = $true; Progress = 100; Method = 'winget'; Attempt = 1; MaxAttempts = 3; Message = 'geladen, wartet auf Installation' }
+  $load = @{ Name = 'Bar'; Status = 'Lädt herunter'; HandedOver = $false; Progress = 40; Method = 'winget'; Attempt = 1; MaxAttempts = 3 }
+  It 'steht als Wartend da, sonst sieht es nach mehr als 5 Downloads gleichzeitig aus' {
+    Format-StatusRow -Item $wait -Width 120 | Should Match '^Foo\s+Wartend\s+\[#+\] 100%'
+    Format-StatusRow -Item $load -Width 120 | Should Match '^Bar\s+Lädt herunter\s'
+    @(Get-ScreenLines -Header 'h' -PrereqRows @() -Items @($wait) -Width 120 -Height 20)[-1].Color | Should Be ([ConsoleColor]::Gray)
+  }
+  It 'macht in einem kleinen Fenster Platz für das, was wirklich läuft' {
+    (Select-VisibleRows -Items @($wait, $wait, $wait, $load) -MaxRows 2).Rows[0].Name | Should Be 'Bar'
+  }
+}
+
 Describe 'Get-StatusColor' {
   It 'Fehlgeschlagen ist rot' { Get-StatusColor -Status 'Fehlgeschlagen' | Should Be ([ConsoleColor]::Red) }
   It 'liefert alle festgelegten Farben' {

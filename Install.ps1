@@ -847,6 +847,7 @@ function Invoke-InstallRun {
     Test-EngineCancelKey -State $s
     [bool]$s.Cancel
   }
+  if (-not $DryRun) { Remove-OldWorkDirs }   # vor der Pruefung des freien Speicherplatzes
   if (-not $DryRun -and -not (Set-KeepAwake -On $true)) { Write-Log -Level Warn -Message 'Energiesparmodus lässt sich nicht verhindern' }
   $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false
   $screenOn = $false; $ctrlCSet = $false; $prevCtrlC = $false
