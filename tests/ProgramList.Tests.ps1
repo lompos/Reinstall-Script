@@ -20,6 +20,12 @@ Describe 'ConvertFrom-ProgramLine' {
     $p.Url | Should Be 'https://example.com/x.exe'; $p.Args | Should Be '/S'
     $p.Needs -join ',' | Should Be 'vcredist,dotnet8'; $p.Sha256 | Should Be 'ABC'
   }
+  It 'erkennt Store-IDs (ohne Punkt)' {
+    $p = ConvertFrom-ProgramLine -Line '9NBLGGH4NNS1   # App-Installer'
+    $p.WingetId | Should Be '9NBLGGH4NNS1'; $p.Name | Should Be 'App-Installer'
+    (ConvertFrom-ProgramLine -Line 'XP89DCGQ3K6VLD').WingetId | Should Be 'XP89DCGQ3K6VLD'
+    (ConvertFrom-ProgramLine -Line 'Battlefield2').WingetId | Should BeNullOrEmpty
+  }
   It 'verwirft http-URLs' { (ConvertFrom-ProgramLine -Line 'X | url:http://example.com/x.exe').Url | Should BeNullOrEmpty }
 
   It 'nimmt -Line auch positional' {
@@ -66,6 +72,15 @@ Describe 'Read-ProgramList' {
     $list = @(Read-ProgramList -Path $f)
     $list.Count | Should Be 2
     $list[0].Key | Should Be 'b.b'; $list[1].Key | Should Be 'a.a'
+  }
+  It 'nennt eine unverschlüsselte Adresse im Log, statt sie stillschweigend zu ignorieren' {
+    $f = Join-Path $TestDrive 'u.txt'
+    [IO.File]::WriteAllText($f, "Tool X | url:http://example.com/x.exe`r`nTool Y | url:https://example.com/y.exe", (New-Object Text.UTF8Encoding $false))
+    $script:Logged = New-Object System.Collections.ArrayList
+    function Write-Log { param([string]$Message, [string]$Level) [void]$script:Logged.Add("$Level $Message") }
+    @(Read-ProgramList -Path $f).Count | Should Be 2
+    $script:Logged.Count | Should Be 1
+    $script:Logged[0] | Should Match '^Warn Tool X: .*https'
   }
   It 'ueberschreibt vorhandene Felder nicht beim Zusammenfuehren' {
     $f = Join-Path $TestDrive 'm.txt'

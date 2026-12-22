@@ -396,7 +396,8 @@ function Invoke-ProgramWorker {
         $job = [hashtable]$r.Job
         $job['Key'] = $Key
         if (-not $job['Method']) { $job['Method'] = $m }
-        $item.Progress = 100; $item.Message = 'geladen, wartet auf Installation'; $item.HandedOver = $true
+        $item.Progress = 100; $item.HandedOver = $true
+        $item.Message = $(if ([string]$job['Kind'] -eq 'local') { 'geladen, wartet auf Installation' } else { 'wartet auf Installation' })
         $State.InstallQueue.Enqueue($job)   # ab hier gehoert das Item dem Installations-Worker
         Write-Log -Message ('{0}: geladen via {1} ({2}) - in der Warteschlange' -f $Key, $m, $job['Kind'])
         return
@@ -504,9 +505,12 @@ function Invoke-QueuedInstall {
     $timeout = [int](Get-EngineOption -State $State -Name 'InstallTimeoutSec' -Default 1200)
     $res = $null
     $loadsItself = @('winget-install', 'choco-install') -contains [string]$Job.Kind
-    if ($loadsItself -and -not (Enter-EngineDownloadSlot -State $State -Item $item)) { return }
+    if ($loadsItself) {
+      if (-not (Enter-EngineDownloadSlot -State $State -Item $item)) { return }
+      $item.Message = '{0} lädt und installiert' -f $item.Method; $item.Progress = 0
+    }
     Add-EngineTrace -State $State -Kind 'start' -Key $key
-    try { $res = Invoke-InstallJob -Job $Job -Tools $State.Tools -TimeoutSec $timeout }
+    try { $res = Invoke-InstallJob -Job $Job -Tools $State.Tools -TimeoutSec $timeout -State $State }
     finally {
       Add-EngineTrace -State $State -Kind 'end' -Key $key
       if ($loadsItself) { Exit-EngineDownloadSlot -State $State }

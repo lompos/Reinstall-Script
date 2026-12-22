@@ -103,6 +103,23 @@ Describe 'Select-VisibleRows' {
   }
 }
 
+Describe 'Compress-PrereqRows (Platz für die Programme)' {
+  It 'fasst Erledigtes zusammen, Warnungen und Laufendes bleiben' {
+    $rows = @(
+      @{ Name='System'; Status='Erfolgreich'; Message='Windows 11' }, @{ Name='Neustart'; Status='Manuell nötig'; Message='Warnung: Neustart ausstehend' },
+      @{ Name='winget'; Status='Erfolgreich'; Message='1.30' }, @{ Name='Laufzeiten'; Status='Installiert gerade'; Message='3/8 fertig' }
+    )
+    $c = @(Compress-PrereqRows -Rows $rows)
+    ($c | ForEach-Object { $_.Name }) -join '|' | Should Be '2 erledigt|Neustart|Laufzeiten'
+    $c[0].Status | Should Be 'Erfolgreich'
+    $c[0].Message | Should Be 'System, winget'
+  }
+  It 'eine einzelne Zeile oder keine bleibt, wie sie ist' {
+    @(Compress-PrereqRows -Rows @(@{ Name='System'; Status='Erfolgreich'; Message='x' }))[0].Name | Should Be 'System'
+    @(Compress-PrereqRows -Rows @()).Count | Should Be 0
+  }
+}
+
 Describe 'Get-ScreenLines (50+ Programme, kleines Fenster)' {
   $items = @(1..60 | ForEach-Object { @{ Key="k$_"; Name="Programm $_"; Status='Erfolgreich'; Progress=100; Method='winget'; Attempt=1; MaxAttempts=3; Message='' } })
   $items[10].Status = 'Lädt herunter'

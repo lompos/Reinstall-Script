@@ -375,17 +375,48 @@ function Set-MethodProgress {
   } catch { }
 }
 
-function New-LineProgressCallback {
-  # Scriptblock fuer Invoke-ProcessWithTimeout -OnOutputLine: Fortschritt aus der Zeile lesen und in den State schreiben.
+function Get-DeliveryProgress {
+  <# Stand eines Downloads laut Uebermittlungsoptimierung (damit laedt winget): @{ Done; Total } in Bytes zu einer dieser Adressen,
+     laufende vor fertigen Downloads; sonst $null. Nur lesend, wirft nie. #>
+  param([string[]]$Url)
+  $found = $null
+  try {
+    foreach ($d in @(Get-DeliveryOptimizationStatus -ErrorAction Stop -WarningAction SilentlyContinue 3>$null)) {
+      if ($Url -notcontains [string]$d.SourceURL -or [long]$d.FileSize -le 0) { continue }
+      $found = @{ Done = [long]$d.TotalBytesDownloaded; Total = [long]$d.FileSize }
+      if ($found.Done -lt $found.Total) { break }
+    }
+  } catch { }
+  return $found
+}
+
+function New-WingetProgressCallback {
+  <# Callbacks fuer Invoke-ProcessWithTimeout, waehrend winget laedt: @{ OnLine; OnTick }. In eine umgeleitete Ausgabe schreibt
+     winget den Fortschritt nicht (aeltere Versionen erst am Ende), die Download-Adresse aber sofort; den Stand dazu kennt die
+     Uebermittlungsoptimierung von Windows. OnTick liefert $true, wenn seit dem letzten Mal Daten dazugekommen sind. #>
   param($State, [string]$Key)
-  if ($null -eq $State) { return $null }
+  $seen = @{ Urls = [string[]]@(); Done = 0L }
   $parser = ${function:Get-ProgressFromLine}
   $setter = ${function:Set-MethodProgress}
-  return {
-    param($line)
-    $p = & $parser $line
-    if ($null -ne $p) { & $setter -State $State -Key $Key -Percent $p }
-  }.GetNewClosure()
+  $reader = ${function:Get-DeliveryProgress}
+  return @{
+    OnLine = {
+      param($line)
+      $m = [regex]::Match([string]$line, 'https?://\S+')
+      if ($m.Success) { $seen.Urls += $m.Value; return }
+      $p = & $parser $line
+      if ($null -ne $p) { & $setter -State $State -Key $Key -Percent $p }
+    }.GetNewClosure()
+    OnTick = {
+      if ($seen.Urls.Count -eq 0) { return $false }
+      $d = & $reader -Url $seen.Urls
+      if ($null -eq $d) { return $false }
+      & $setter -State $State -Key $Key -Percent ([int][Math]::Floor($d.Done * 100 / $d.Total))
+      $more = $d.Done -gt $seen.Done
+      $seen.Done = $d.Done
+      return $more
+    }.GetNewClosure()
+  }
 }
 
 function New-PercentProgressCallback {
@@ -501,6 +532,7 @@ function Invoke-FileDownload {
     while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
       $dst.Write($buf, 0, $n)
       $done += $n
+      if (Invoke-MainTick) { $reason = 'Abgebrochen'; throw $reason }
       if ($total -gt 0 -and $OnProgress) {
         $pct = [int][Math]::Floor($done * 100 / $total)
         if ($pct -ne $last) { $last = $pct; try { & $OnProgress $pct } catch { } }
@@ -797,11 +829,12 @@ function Invoke-WingetMethodDownload {
   }
 
   $dir = Initialize-MethodDir -WorkDir $WorkDir -Key $Key -Method 'winget'
+  $progress = New-WingetProgressCallback -State $State -Key $Key
   while ($true) {
     $argLine = 'download --id {0} --exact {1} -d "{2}" --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $id, (Get-WingetSourceArgument -PackageId $id), $dir
     if ($scope) { $argLine += ' --scope ' + $scope }
     Write-Log -Message ("winget {0}" -f $argLine)
-    $r = Invoke-ProcessWithTimeout -FilePath $winget -Arguments $argLine -TimeoutSec $TimeoutSec -OnOutputLine (New-LineProgressCallback -State $State -Key $Key)
+    $r = Invoke-ProcessWithTimeout -FilePath $winget -Arguments $argLine -TimeoutSec $TimeoutSec -OnOutputLine $progress.OnLine -OnTick $progress.OnTick
     if (-not $scope -or $r.ExitCode -ne 0x8A150010) { break }
     $scope = ''; $wingetInstall.Scope = ''   # doch kein Installer fuer alle Benutzer
   }
@@ -876,6 +909,19 @@ function Get-FileNameFromUrl {
   return $name
 }
 
+function Get-FileTypeFromContent {
+  # '.exe', '.msi' oder '.zip' anhand der ersten Bytes, sonst ''
+  param([Parameter(Mandatory)][string]$Path)
+  $b = New-Object byte[] 4
+  $s = [System.IO.File]::OpenRead($Path)
+  try { [void]$s.Read($b, 0, 4) } finally { $s.Dispose() }
+  $hex = [BitConverter]::ToString($b)
+  if ($hex -like '4D-5A-*') { return '.exe' }
+  if ($hex -eq 'D0-CF-11-E0') { return '.msi' }
+  if ($hex -eq '50-4B-03-04') { return '.zip' }
+  return ''
+}
+
 function Invoke-DirectMethodDownload {
   param($Program, [string]$WorkDir, $State, [string]$Key, [int]$TimeoutSec)
   $src = Resolve-DirectSource -Program $Program
@@ -885,6 +931,15 @@ function Invoke-DirectMethodDownload {
   Write-Log -Message ("Direktdownload {0} -> {1}" -f $src.Url, $dest)
   $dl = Invoke-FileDownload -Url $src.Url -Destination $dest -TimeoutSec $TimeoutSec -OnProgress (New-PercentProgressCallback -State $State -Key $Key)
   if (-not $dl.Ok) { return New-DownloadResult -Ok $false -Reason $dl.Reason -Retry $true }
+  if ([System.IO.Path]::GetFileName($dest) -eq 'setup.exe') {
+    # Adressen wie ".../download/latest" verraten den Dateityp nicht - dann bestimmt ihn der Inhalt
+    $type = Get-FileTypeFromContent -Path $dest
+    if ($type -and $type -ne '.exe') {
+      $renamed = [System.IO.Path]::ChangeExtension($dest, $type)
+      Move-Item -LiteralPath $dest -Destination $renamed -Force
+      $dest = $renamed
+    }
+  }
   $trust = Test-DownloadTrust -Path $dest -Sha256 ([string]$Program.Sha256) -ExpectedSigner ([string]$src.ExpectedSigner)
   if (-not $trust.Ok) {
     Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
@@ -964,11 +1019,13 @@ function Get-ChocoExe {
 }
 
 function Invoke-InstallJob {
-  <# Fuehrt einen Job aus der Warteschlange aus. Rueckgabe wie Get-ExitCodeInfo. Timeout -> Failed, Retry, 'Timeout'. #>
+  <# Fuehrt einen Job aus der Warteschlange aus. Rueckgabe wie Get-ExitCodeInfo. Timeout -> Failed, Retry, 'Timeout'.
+     Mit -State: Ladefortschritt von "winget install" im Item (und keine Frist, solange dabei Daten kommen). #>
   param(
     [Parameter(Mandatory)][hashtable]$Job,
     [AllowNull()][hashtable]$Tools,
-    [int]$TimeoutSec = 1200
+    [int]$TimeoutSec = 1200,
+    $State
   )
   if ($null -eq $Tools) { $Tools = @{} }
   $kind = [string]$Job.Kind
@@ -994,11 +1051,16 @@ function Invoke-InstallJob {
     }
     if (-not $file) { return New-ExitInfo -Result 'Failed' -Retry $false -Reboot $false -Message 'Kein Installer angegeben' -ExitCode -1 }
 
+    $watch = @{}
+    if ($kind -eq 'winget-install') {
+      $progress = New-WingetProgressCallback -State $State -Key ([string]$Job.Key)
+      $watch = @{ OnOutputLine = $progress.OnLine; OnTick = $progress.OnTick }
+    }
     $asUser = [bool]$Job.AsLimitedUser
     for ($try = 1; $try -le 2; $try++) {
       Write-Log -Message ("Installiere {0} ({1}{2}): {3} {4}" -f $Job.Key, $kind, $(if ($asUser) { ', als Benutzer' } else { '' }), $file, $argLine)
       if ($asUser) { $r = Invoke-AsLimitedUser -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
-      else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+      else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec @watch }
       # "winget install" mit unpassendem Bereich bzw. unpassenden Rechten: einmal andersherum, bevor die Methode als gescheitert gilt
       if ($kind -ne 'winget-install' -or $null -eq $r) { break }
       if ($r.ExitCode -eq 0x8A150010 -and $argLine -match ' --scope \w+$') { $argLine = $argLine -replace ' --scope \w+$', '' }

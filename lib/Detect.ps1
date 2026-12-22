@@ -24,8 +24,13 @@ function Invoke-ToolWithTimeout {
     try {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        if ($proc.WaitForExit([int]([Math]::Max(1, $TimeoutSec) * 1000))) {
+        [void]$proc.StandardError.ReadToEndAsync()   # nur leeren, sonst kann das Programm daran hängen bleiben
+        $end = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, $TimeoutSec))
+        $stop = $false
+        while (-not ($exited = $proc.WaitForExit(200)) -and -not $stop -and [DateTime]::UtcNow -lt $end) {
+            if ($Script:MainTick) { $stop = Invoke-MainTick }   # im Hauptthread: Anzeige läuft weiter, Strg+C wirkt
+        }
+        if ($exited) {
             $proc.WaitForExit()   # wartet, bis die Ausgabe-Streams vollständig sind
             $result.ExitCode = $proc.ExitCode
             [void]$outTask.Wait(5000)
@@ -159,10 +164,12 @@ function Test-ProgramInstalled {
     $core = Get-ProgramCoreName -Name $name
     if ($core.Length -ge 4 -and $core -ne $name) { $candidates.Add($core) }
     foreach ($cand in $candidates) {
-        $pattern = [Management.Automation.WildcardPattern]::Escape($cand) + '*'
+        # Anzeigenamen: dahinter darf eine Version oder ein Zusatz stehen, aber kein längeres Wort ("Steam" ist nicht "SteamVR")
+        $word = '^' + [regex]::Escape($cand) + '(?![\p{L}\p{N}])'
         foreach ($n in @($Inventory.ArpNames)) {
-            if ($n -and ($n -like $pattern)) { return 'registry' }
+            if ($n -and ($n -match $word)) { return 'registry' }
         }
+        $pattern = [Management.Automation.WildcardPattern]::Escape($cand) + '*'
         foreach ($n in @($Inventory.AppxNames)) {
             if ($n -and ($n -like $pattern)) { return 'appx' }
         }

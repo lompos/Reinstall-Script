@@ -113,6 +113,17 @@ function Select-VisibleRows {
   return @{ Rows = $rows; Hidden = ($n - $rows.Count) }
 }
 
+function Compress-PrereqRows {
+  <# Sind die Voraussetzungen durch, zaehlt der Platz fuer die Programme (11 Zeilen sind in einem Fenster mit 30 Zeilen ein
+     Drittel): Erledigtes kommt in eine Zeile, Warnungen, Fehler und Laufendes bleiben einzeln stehen. #>
+  param([AllowNull()][AllowEmptyCollection()][hashtable[]]$Rows)
+  $all = @($Rows | Where-Object { $null -ne $_ })
+  $done = @($all | Where-Object { [string]$_.Status -eq 'Erfolgreich' })
+  if ($done.Count -lt 2) { return $all }
+  @{ Name = ('{0} erledigt' -f $done.Count); Status = 'Erfolgreich'; Message = (@($done | ForEach-Object { $_.Name }) -join ', ') }
+  $all | Where-Object { [string]$_.Status -ne 'Erfolgreich' }
+}
+
 # ---------------------------------------------------------------- Bildaufbau (rein, testbar)
 
 function Get-ScreenLines {

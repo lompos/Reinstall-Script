@@ -65,6 +65,22 @@ Describe 'Get-ProgramCoreName' {
     }
 }
 
+Describe 'Test-ProgramInstalled: nur ganze Wörter' {
+    $none = New-Object 'Collections.Generic.HashSet[string]'
+    $inv = [pscustomobject]@{ WingetIds = $none; ChocoIds = $none; ArpNames = @('SteamVR', 'Discordia 2', 'Python 3.12.4 (64-bit)', 'Notepad++ (64-bit x64)'); AppxNames = @('SpotifyAB.SpotifyMusic') }
+    It 'ein längeres Wort ist ein anderes Programm' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Steam'}) -Inventory $inv | Should BeNullOrEmpty
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Discord'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'Version oder Zusatz dahinter ist dasselbe Programm' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Python 3.12'}) -Inventory $inv | Should Be 'registry'
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Notepad++'}) -Inventory $inv | Should Be 'registry'
+    }
+    It 'Paketnamen aus dem Store haben keine Wortgrenzen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Spotify'}) -Inventory $inv | Should Be 'appx'
+    }
+}
+
 Describe 'Test-ProgramInstalled: Kernname (Klammer/Kommentar im Namen)' {
     $inv = [pscustomobject]@{
         WingetIds = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))

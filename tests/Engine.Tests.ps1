@@ -207,7 +207,7 @@ function Invoke-MethodDownload {
   return @{ Ok = $true; Reason = ''; Retry = $false; Job = @{ Key = $Program.Key; Method = $Method; Kind = $kind; PackageId = $Program.Key } }
 }
 function Invoke-InstallJob {
-  param($Job, $Tools, $TimeoutSec)
+  param($Job, $Tools, $TimeoutSec, $State)
   Start-Sleep -Milliseconds 1500
   return [pscustomobject]@{ Result = 'Success'; Retry = $false; Reboot = $false; Message = 'Erfolgreich'; ExitCode = 0 }
 }
@@ -368,6 +368,14 @@ Describe 'Invoke-ProgramWorker' {
       $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
       $j.Key | Should Be 'foo.bar'
       $j.Method | Should Be 'winget'
+    }
+  }
+  Context 'winget install lädt selbst: hier ist noch nichts geladen' {
+    It 'winget install lädt selbst: hier ist noch nichts geladen' {
+      Mock Invoke-MethodDownload { @{ Ok = $true; Reason = ''; Retry = $false; Job = (New-TestJob -Key 'foo.bar' -Command 'exit 0' -Kind 'winget-install') } }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Message | Should Be 'wartet auf Installation'
     }
   }
   Context 'Download einer Methode scheitert -> nächste Methode' {
@@ -860,6 +868,23 @@ Describe 'Invoke-InstallWorker' {
       Invoke-InstallWorker -State $s
       Test-Path -LiteralPath $dir | Should Be $false
       $s.Items['boom.eins'].Status | Should Be 'Fehlgeschlagen'
+    }
+  }
+  Context 'winget install und choco install laden selbst: das steht dabei' {
+    It 'winget install und choco install laden selbst: das steht dabei' {
+      $script:JobView = @{}
+      Mock Invoke-InstallJob {
+        $it = $State.Items[$Job.Key]
+        $script:JobView[$Job.Key] = '{0}|{1}|{2}' -f $it.Status, $it.Message, $it.Progress
+        New-Result -Result 'Success' -Message 'Erfolgreich'
+      }
+      $s = New-TestState -Lines @('Selbst.Eins', 'Lokal.Zwei')
+      Set-Queued -State $s -Key 'selbst.eins'; Set-Queued -State $s -Key 'lokal.zwei' -Kind 'local'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $script:JobView['selbst.eins'] | Should Be 'Installiert gerade|winget lädt und installiert|0'
+      $script:JobView['lokal.zwei'] | Should Be 'Installiert gerade||100'
+      $s.Items['selbst.eins'].Progress | Should Be 100
     }
   }
   Context 'Exception in einem Job stoppt die anderen nicht' {

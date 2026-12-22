@@ -96,10 +96,46 @@ Describe 'Invoke-ProcessWithTimeout' {
     $r.ExitCode | Should Be 0
     ($sw.Elapsed.TotalSeconds -lt 12) | Should Be $true
   }
+  It 'OnTick mit $true ("es geht voran"): die Frist beginnt von vorn' {
+    $script:n = 0
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 6 127.0.0.1 >nul & exit 4' -TimeoutSec 2 -OnTick { $script:n++; $true }
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Be 4
+    ($script:n -ge 3) | Should Be $true
+  }
+  It 'OnTick ohne Fortschritt: die Frist gilt' {
+    (Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 46 127.0.0.1 >nul' -TimeoutSec 2 -OnTick { $false }).TimedOut | Should Be $true
+  }
   It 'wirft nicht bei nicht vorhandener Datei, sondern meldet Fehler' {
     $r = Invoke-ProcessWithTimeout -FilePath 'C:\gibt\es\nicht.exe' -Arguments '' -TimeoutSec 5
     $r.TimedOut | Should Be $false
     $r.ExitCode | Should Not Be 0
+  }
+}
+
+Describe 'Invoke-MainTick (Lebenszeichen und Strg+C während langer Schritte im Hauptthread)' {
+  AfterEach { $Script:MainTick = $null }
+  It 'nichts gesetzt: $false' { Invoke-MainTick | Should Be $false }
+  It 'läuft während eines Prozesses, höchstens alle 200 ms' {
+    $script:n = 0
+    $Script:MainTick = { $script:n++; $false }
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 3 127.0.0.1 >nul' -TimeoutSec 30
+    $r.ExitCode | Should Be 0
+    ($script:n -ge 3 -and $script:n -le 15) | Should Be $true
+  }
+  It 'liefert der Rückruf $true (Abbruch), endet der Prozess samt Kindern sofort' {
+    $Script:MainTick = { $true }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 48 127.0.0.1 >nul' -TimeoutSec 60
+    ($sw.Elapsed.TotalSeconds -lt 10) | Should Be $true
+    $r.TimedOut | Should Be $false
+    $r.ExitCode | Should Not Be 0
+    Start-Sleep -Milliseconds 500
+    @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { $_.CommandLine -match '-n 48 ' }).Count | Should Be 0
+  }
+  It 'ein Fehler im Rückruf stört nicht' {
+    $Script:MainTick = { throw 'Anzeige kaputt' }
+    Invoke-MainTick | Should Be $false
   }
 }
 

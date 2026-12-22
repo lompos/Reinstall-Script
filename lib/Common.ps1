@@ -47,15 +47,28 @@ function Write-Log {
 
 # ---------------------------------------------------------------- Prozess mit Timeout
 
+function Invoke-MainTick {
+  <# Lebenszeichen waehrend langer Schritte im Hauptthread (Voraussetzungen, Inventar): ruft hoechstens alle 200 ms
+     $Script:MainTick auf (setzt Install.ps1: Anzeige neu zeichnen, Strg+C pruefen). $true = abbrechen. In den Runspaces der
+     Engine ist nichts gesetzt -> $false. Wirft nie. #>
+  if ($null -eq $Script:MainTick) { return $false }
+  $now = [DateTime]::UtcNow
+  if ($null -ne $Script:MainTickLast -and [Math]::Abs(($now - $Script:MainTickLast).TotalMilliseconds) -lt 200) { return $false }
+  $Script:MainTickLast = $now
+  try { return [bool](& $Script:MainTick) } catch { return $false }
+}
+
 function Invoke-ProcessWithTimeout {
   <# Startet einen Prozess, liest stdout+stderr zeilenweise (optional an -OnOutputLine) und beendet bei Timeout
-     den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout.
+     den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout. -OnTick wird etwa jede Sekunde aufgerufen;
+     liefert es $true ("es geht voran"), beginnt die Frist von vorn. Abbruch im Hauptthread: siehe Invoke-MainTick.
      Rueckgabe: @{ ExitCode; TimedOut; Output }. Wirft nicht; ein nicht startbarer Prozess liefert ExitCode -1. #>
   param(
     [Parameter(Mandatory)][string]$FilePath,
     [string]$Arguments = '',
     [int]$TimeoutSec = 0,
-    [scriptblock]$OnOutputLine
+    [scriptblock]$OnOutputLine,
+    [scriptblock]$OnTick
   )
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $FilePath
@@ -82,7 +95,7 @@ function Invoke-ProcessWithTimeout {
   $deadline = $null
   if ($TimeoutSec -gt 0) { $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec) }
   $timedOut = $false
-  $lastProgress = [DateTime]::UtcNow
+  $lastProgress = $lastTick = [DateTime]::UtcNow
   $exitSeen = $null
   $drainCapSec = 5   # hoechstens so lange nach Prozessende noch auf Ausgabe warten
 
@@ -112,11 +125,19 @@ function Invoke-ProcessWithTimeout {
       $quietSince = if ($lastProgress -gt $exitSeen) { $lastProgress } else { $exitSeen }
       if ($bothDone -or (($now - $quietSince).TotalSeconds -gt 1) -or (($now - $exitSeen).TotalSeconds -gt $drainCapSec)) { break }
       if ($null -ne $deadline -and $now -gt $deadline) { break }   # Timeout gilt auch nach dem Prozessende
-    } elseif ($null -ne $deadline -and $now -gt $deadline) {
-      $timedOut = $true
-      try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
-      try { if (-not $p.HasExited) { $p.Kill() } } catch { }
-      break
+    } else {
+      if ($OnTick -and ($now - $lastTick).TotalSeconds -ge 1) {
+        $lastTick = $now
+        $alive = $false
+        try { $alive = [bool](& $OnTick) } catch { }
+        if ($alive -and $null -ne $deadline) { $deadline = $now.AddSeconds($TimeoutSec) }
+      }
+      $timedOut = ($null -ne $deadline -and $now -gt $deadline)
+      if ($timedOut -or (Invoke-MainTick)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+        try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+        break
+      }
     }
     if (-not $progress) { Start-Sleep -Milliseconds 25 }
   }

@@ -254,6 +254,55 @@ Describe 'Get-ProgressFromLine – Einheiten' {
   It 'leer' { Get-ProgressFromLine '' | Should BeNullOrEmpty }
 }
 
+Describe 'Get-DeliveryProgress (Stand laut Übermittlungsoptimierung)' {
+  $u = 'https://a.example/x.exe'
+  It 'nimmt den laufenden Download mit dieser Adresse' {
+    Mock Get-DeliveryOptimizationStatus {
+      [pscustomobject]@{ SourceURL = 'https://b.example/y.exe'; Status = 'Downloading'; TotalBytesDownloaded = 900; FileSize = 1000 }
+      [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Downloading'; TotalBytesDownloaded = 250; FileSize = 1000 }
+      [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Caching'; TotalBytesDownloaded = 1000; FileSize = 1000 }
+    }
+    $d = Get-DeliveryProgress -Url @('https://c.example/', $u)
+    $d.Done | Should Be 250; $d.Total | Should Be 1000
+  }
+  It 'läuft keiner mehr, den fertigen' {
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Caching'; TotalBytesDownloaded = 1000; FileSize = 1000 } }
+    (Get-DeliveryProgress -Url $u).Done | Should Be 1000
+  }
+  It 'fremde Adresse, unbekannte Größe oder Fehler: nichts' {
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://b.example/y.exe'; Status = 'Downloading'; TotalBytesDownloaded = 9; FileSize = 10 } }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Downloading'; TotalBytesDownloaded = 9; FileSize = 0 } }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+    Mock Get-DeliveryOptimizationStatus { throw 'Dienst aus' }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+  }
+}
+
+Describe 'New-WingetProgressCallback' {
+  It 'merkt sich die Adresse aus der Ausgabe und trägt den Stand ein; $true nur bei neuen Daten' {
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    $script:DoneBytes = 100
+    Mock Get-DeliveryProgress { @{ Done = $script:DoneBytes; Total = 1000 } }
+    $cb = New-WingetProgressCallback -State $state -Key 'foo.bar'
+    & $cb.OnTick | Should Be $false   # Adresse noch unbekannt
+    & $cb.OnLine 'https://a.example/x.exe wird heruntergeladen'
+    & $cb.OnTick | Should Be $true
+    $state.Items['foo.bar'].Progress | Should Be 10
+    & $cb.OnTick | Should Be $false
+    $script:DoneBytes = 500
+    & $cb.OnTick | Should Be $true
+    $state.Items['foo.bar'].Progress | Should Be 50
+    Assert-MockCalled Get-DeliveryProgress -Scope It -Times 3 -Exactly -ParameterFilter { $Url -contains 'https://a.example/x.exe' }
+  }
+  It 'ohne State (z. B. in Tests) nur die Frist' {
+    Mock Get-DeliveryProgress { @{ Done = 1; Total = 1000 } }
+    $cb = New-WingetProgressCallback -State $null -Key 'foo.bar'
+    & $cb.OnLine 'Downloading https://a.example/x.exe'
+    & $cb.OnTick | Should Be $true
+  }
+}
+
 Describe 'Get-WingetVersion' {
   It 'liest die Version aus --version' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "v1.30.320`r`n" } }
@@ -593,6 +642,19 @@ Describe 'Invoke-MethodDownload – winget' {
       $FilePath -eq 'C:\w.exe' -and $Arguments -like 'download --id Foo.Bar --exact --source winget -d "*" --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
   }
+  It 'zeigt während des Ladens den Stand und verlängert dabei die Frist' {
+    $probe = @{}
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    Mock Get-DeliveryProgress { @{ Done = 400; Total = 1000 } }
+    Mock Invoke-ProcessWithTimeout {
+      & $OnOutputLine 'Downloading https://a.example/foo.exe'
+      $probe.Alive = & $OnTick
+      $probe.Progress = $state.Items['foo.bar'].Progress
+      @{ ExitCode = -1978335212; TimedOut = $false; Output = '' }
+    }
+    [void](Invoke-MethodDownload -Program $prog -Method 'winget' -Tools @{ Winget = 'C:\w.exe'; WingetCanDownload = $true } -WorkDir $TestDrive -State $state)
+    $probe.Alive | Should Be $true; $probe.Progress | Should Be 40
+  }
   It 'Download ok, aber zip -> winget install' {
     Mock Invoke-ProcessWithTimeout {
       $dir = [regex]::Match($Arguments, '-d "([^"]+)"').Groups[1].Value
@@ -782,6 +844,16 @@ Describe 'HTTPS bei jeder Weiterleitung' {
     $r.Ok | Should Be $false; $r.Reason | Should Match 'HTTPS'
     Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
   }
+  Context 'Abbruch im Hauptthread (Strg+C)' {
+    It 'Invoke-FileDownload hört sofort auf, keine Dateien' {
+      Mock Get-HttpResponseOnce { New-FakeResponse -Status 200 -Body ([byte[]](1..200)) }
+      Mock Invoke-MainTick { $true }
+      $d = Join-Path $TestDrive 'h.bin'
+      $r = Invoke-FileDownload -Url 'https://a.example/h.bin' -Destination $d -TimeoutSec 5
+      $r.Ok | Should Be $false; $r.Reason | Should Be 'Abgebrochen'
+      Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
+    }
+  }
   It 'Invoke-FileDownload: gestreamt, Fortschritt, erst am Ende umbenannt' {
     $body = [byte[]](1..200)
     Mock Get-HttpResponseOnce { New-FakeResponse -Status 200 -Body $body }
@@ -861,6 +933,17 @@ Describe 'Invoke-MethodDownload – direct' {
     $r.Job.FilePath | Should Be 'msiexec.exe'
     $r.Job.Arguments | Should Match '^/i ".+a\.msi" /qn /norestart$'
   }
+  It 'Adresse ohne Dateinamen (".../download/latest"): der Inhalt bestimmt den Typ' {
+    Mock Test-DownloadTrust { @{ Ok = $true; Reason = '' } }
+    $p = [pscustomobject]@{ Key = 'l'; Name = 'L'; Url = 'https://example.com/download/latest'; Args = ''; Sha256 = '' }
+    Mock Invoke-FileDownload { [IO.File]::WriteAllBytes($Destination, [byte[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1)); @{ Ok = $true; Reason = '' } }
+    $r = Invoke-MethodDownload -Program $p -Method 'direct' -Tools @{} -WorkDir $TestDrive
+    $r.Job.FilePath | Should Be 'msiexec.exe'
+    $r.Job.Arguments | Should Match '^/i ".+\\setup\.msi" /qn /norestart$'
+    Test-Path -LiteralPath ([regex]::Match($r.Job.Arguments, '"([^"]+)"').Groups[1].Value) | Should Be $true
+    Mock Invoke-FileDownload { [IO.File]::WriteAllBytes($Destination, [byte[]](0x4D, 0x5A, 0x90, 0)); @{ Ok = $true; Reason = '' } }
+    (Invoke-MethodDownload -Program $p -Method 'direct' -Tools @{} -WorkDir $TestDrive).Job.FilePath | Should Match '\\setup\.exe$'
+  }
   It 'Signatur/Hash falsch -> Ok=$false, Datei gelöscht' {
     Mock Invoke-FileDownload { Set-Content $Destination 'x'; @{ Ok = $true; Reason = '' } }
     Mock Test-DownloadTrust { @{ Ok = $false; Reason = 'Signatur ungültig' } }
@@ -935,6 +1018,20 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -ParameterFilter {
       $FilePath -eq 'C:\w.exe' -and $Arguments -eq 'install --id Foo.Bar --exact --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
+  }
+  It 'winget-install: Stand beim Laden, Frist erst ohne neue Daten' {
+    $probe = @{}
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    Mock Get-DeliveryProgress { @{ Done = 700; Total = 1000 } }
+    Mock Invoke-ProcessWithTimeout {
+      & $OnOutputLine 'Downloading https://a.example/foo.zip'
+      $probe.Alive = & $OnTick
+      $probe.Progress = $state.Items['foo.bar'].Progress
+      @{ ExitCode = 0; TimedOut = $false; Output = '' }
+    }
+    $r = Invoke-InstallJob -Job @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false } -Tools $tools -TimeoutSec 60 -State $state
+    $r.Result | Should Be 'Success'
+    $probe.Alive | Should Be $true; $probe.Progress | Should Be 70
   }
   It 'winget-install als Benutzer: --scope user über Invoke-AsLimitedUser' {
     Mock Invoke-AsLimitedUser { @{ ExitCode = 0; TimedOut = $false } }
