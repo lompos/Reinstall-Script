@@ -366,6 +366,16 @@ function Find-WorkingWinget {
   return $null
 }
 
+function Register-WingetPackage {
+  <# Weg 0: Auf frischem Windows liegt der App Installer (winget) meist schon auf dem PC, ist fuer den gerade erst
+     angemeldeten Benutzer aber noch nicht registriert (das macht sonst der Store nebenbei, oft Minuten spaeter).
+     Offizieller Microsoft-Befehl dafuer, laedt nichts. Rueckgabe: [bool] (Exit 0). #>
+  Write-Log -Message 'winget: Weg 0 - vorhandenen App Installer für diesen Benutzer registrieren'
+  $r = Invoke-PowerShellScript -Script 'Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -TimeoutSec 180
+  Write-Log -Message ('winget Weg 0: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
+}
+
 function Install-WingetViaModule {
   <# Weg 1: NuGet-Provider + Modul Microsoft.WinGet.Client + Repair-WinGetPackageManager -AllUsers -Latest. Rueckgabe: [bool] (Exit 0). #>
   $script = @'
@@ -384,41 +394,79 @@ Repair-WinGetPackageManager -AllUsers -Latest
   return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
 }
 
+function Get-WingetLicenseUrl {
+  <# Adresse der Lizenzdatei (*_License1.xml) der neuesten winget-Veroeffentlichung; ihr Name wechselt mit jeder Version.
+     $null, wenn nicht ermittelbar. #>
+  try {
+    $rel = (Get-WebText -Url 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -TimeoutSec 30) | ConvertFrom-Json
+    $asset = @($rel.assets | Where-Object { $_.name -like '*License1.xml' }) | Select-Object -First 1
+    if ($asset -and [string]$asset.browser_download_url -match '^https://github\.com/microsoft/winget-cli/') { return [string]$asset.browser_download_url }
+  } catch { Write-Log -Message ('winget-Lizenzdatei nicht ermittelbar: {0}' -f $_.Exception.Message) -Level Warn }
+  return $null
+}
+
 function Install-WingetViaAppx {
-  <# Weg 2: VCLibs, UI.Xaml 2.8 und App Installer laden und per Add-AppxPackage einspielen. Rueckgabe: [bool] (App Installer ok). #>
+  <# Weg 2: App Installer und alle Abhaengigkeiten aus derselben winget-Veroeffentlichung laden (die Abhaengigkeiten
+     wechseln mit der Version, deshalb keine festen Einzeladressen) und zusammen einspielen: fuer den Benutzer
+     (Add-AppxPackage) und fuer alle Benutzer samt Lizenz (Add-AppxProvisionedPackage). Rueckgabe: [bool] #>
   $arch = (Get-SystemArchitecture).ToLowerInvariant()
   if ($arch -ne 'x64' -and $arch -ne 'arm64' -and $arch -ne 'x86') {
     Write-Log -Message ('winget Weg 2: Architektur {0} nicht unterstützt' -f $arch) -Level Warn
     return $false
   }
+  $base = 'https://github.com/microsoft/winget-cli/releases/latest/download/'
   $dir = Join-Path (Join-Path $env:TEMP 'ReinstallScript') ('prereq-' + [guid]::NewGuid().ToString('N'))
-  $steps = @(
-    @{ Name = 'VCLibs';    Url = ('https://aka.ms/Microsoft.VCLibs.{0}.14.00.Desktop.appx' -f $arch); File = 'VCLibs.appx';    Required = $false },
-    @{ Name = 'UI.Xaml';   Url = ('https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.{0}.appx' -f $arch); File = 'UIXaml.appx'; Required = $false },
-    @{ Name = 'AppInstaller'; Url = 'https://aka.ms/getwinget'; File = 'AppInstaller.msixbundle'; Required = $true }
-  )
-  $ok = $false
   try {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    Write-Log -Message 'winget: Weg 2 - Add-AppxPackage (VCLibs, UI.Xaml, App Installer)'
-    foreach ($s in $steps) {
-      $dest = Join-Path $dir $s.File
-      $d = Invoke-FileDownload -Url $s.Url -Destination $dest -TimeoutSec 300
-      if (-not $d -or -not $d.Ok) {
-        Write-Log -Message ('winget Weg 2: Download {0} fehlgeschlagen: {1}' -f $s.Name, $(if ($d) { $d.Reason } else { '?' })) -Level Warn
-        if ($s.Required) { return $false }
-        continue
-      }
-      $r = Invoke-PowerShellScript -Script ('Add-AppxPackage -Path ''{0}'' -ErrorAction Stop' -f $dest.Replace("'", "''")) -TimeoutSec 300
-      Write-Log -Message ('winget Weg 2: {0} Exit {1}, Timeout {2}: {3}' -f $s.Name, $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
-      if ($s.Required) { $ok = ((-not $r.TimedOut) -and $r.ExitCode -eq 0) }
+    Write-Log -Message 'winget: Weg 2 - App Installer und Abhängigkeiten von github.com/microsoft/winget-cli'
+    $bundle = Join-Path $dir 'AppInstaller.msixbundle'
+    $d = Invoke-FileDownload -Url ($base + 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle') -Destination $bundle -TimeoutSec 1800
+    if (-not $d -or -not $d.Ok) {
+      Write-Log -Message ('winget Weg 2: Download App Installer fehlgeschlagen: {0}' -f $(if ($d) { $d.Reason } else { '?' })) -Level Warn
+      return $false
     }
+
+    # Abhaengigkeiten und Lizenz: fehlen sie, wird es trotzdem versucht (vielleicht sind sie schon auf dem PC)
+    $deps = @()
+    $zip = Join-Path $dir 'Dependencies.zip'
+    $d = Invoke-FileDownload -Url ($base + 'DesktopAppInstaller_Dependencies.zip') -Destination $zip -TimeoutSec 1800
+    if ($d -and $d.Ok) {
+      try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $depDir = Join-Path $dir 'dep'
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $depDir)
+        $deps = @(Get-ChildItem -LiteralPath (Join-Path $depDir $arch) -Filter '*.appx' -File -ErrorAction Stop | ForEach-Object { $_.FullName })
+      } catch { Write-Log -Message ('winget Weg 2: Abhängigkeiten nicht entpackbar: {0}' -f $_.Exception.Message) -Level Warn }
+    } else { Write-Log -Message ('winget Weg 2: Download Abhängigkeiten fehlgeschlagen: {0}' -f $(if ($d) { $d.Reason } else { '?' })) -Level Warn }
+    $license = ''
+    $url = Get-WingetLicenseUrl
+    if ($url) {
+      $d = Invoke-FileDownload -Url $url -Destination (Join-Path $dir 'License1.xml') -TimeoutSec 120
+      if ($d -and $d.Ok) { $license = Join-Path $dir 'License1.xml' }
+    }
+
+    $q = { param($t) "'" + ([string]$t).Replace("'", "''") + "'" }
+    $script = @(
+      ('$pkg = ' + (& $q $bundle))
+      ('$deps = @(' + ((@($deps) | ForEach-Object { & $q $_ }) -join ', ') + ')')
+      ('$license = ' + (& $q $license))
+      '$user = @{ Path = $pkg }; $all = @{ Online = $true; PackagePath = $pkg }'
+      'if ($deps.Count -gt 0) { $user.DependencyPath = $deps; $all.DependencyPackagePath = $deps }'
+      'if ($license) { $all.LicensePath = $license } else { $all.SkipLicense = $true }'
+      '$ok = $false'
+      'try { Add-AppxPackage @user -ErrorAction Stop; $ok = $true; "Benutzer: ok" } catch { "Benutzer: " + $_.Exception.Message }'
+      'try { Add-AppxProvisionedPackage @all -ErrorAction Stop | Out-Null; $ok = $true; "Alle Benutzer: ok" } catch { "Alle Benutzer: " + $_.Exception.Message }'
+      'if (-not $ok) { exit 1 }'
+    ) -join "`r`n"
+    $r = Invoke-PowerShellScript -Script $script -TimeoutSec 900
+    Write-Log -Message ('winget Weg 2: {0} Abhängigkeiten, Lizenz {1}: Exit {2}, Timeout {3}: {4}' -f $deps.Count, [bool]$license, $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+    return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
   } catch {
     Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn
+    return $false
   } finally {
     try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
   }
-  return $ok
 }
 
 function Initialize-Winget {
@@ -468,18 +516,18 @@ function Initialize-WingetCore {
     if ($found) { Write-Log -Message ('winget {0} ist älter als 1.8 - versuche Aktualisierung' -f $found.Version) -Level Warn }
     else { Write-Log -Message 'winget nicht gefunden - richte es ein' -Level Warn }
 
-    # Weg 1 (Modul). Exit 0 heisst nicht, dass winget nutzbar ist -> immer nachpruefen.
-    try { [void](Install-WingetViaModule) } catch { Write-Log -Message ('winget Weg 1: {0}' -f $_.Exception.Message) -Level Warn }
-    Add-WindowsAppsToPath
-    $after = Find-WorkingWinget
-    $good = $false
-    if ($after) { $good = [bool](Test-WingetSupportsDownload -Version $after.Version) }
-    if (-not $good) {
-      Write-Log -Message 'winget nach Weg 1 nicht nutzbar bzw. weiter zu alt - versuche Weg 2 (Appx)' -Level Warn
-      try { [void](Install-WingetViaAppx) } catch { Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn }
+    # Weg 0 (registrieren, nur wenn gar keines da ist), Weg 1 (Modul), Weg 2 (App Installer direkt). Exit 0 heisst
+    # nicht, dass winget nutzbar ist -> nach jedem Weg nachpruefen und beim ersten Erfolg aufhoeren.
+    $ways = @('Install-WingetViaModule', 'Install-WingetViaAppx')
+    if (-not $found) { $ways = @('Register-WingetPackage') + $ways }
+    $after = $null
+    foreach ($way in $ways) {
+      try { [void](& $way) } catch { Write-Log -Message ('{0}: {1}' -f $way, $_.Exception.Message) -Level Warn }
       Add-WindowsAppsToPath
-      $after2 = Find-WorkingWinget
-      if ($after2) { $after = $after2 }
+      $now = Find-WorkingWinget
+      if ($now) { $after = $now }
+      if ($now -and (Test-WingetSupportsDownload -Version $now.Version)) { break }
+      Write-Log -Message ('winget nach {0} nicht nutzbar bzw. weiter zu alt' -f $way) -Level Warn
     }
     if ($after -and (-not $found -or $after.Version -ge $found.Version)) { $found = $after }
     if ($found) {

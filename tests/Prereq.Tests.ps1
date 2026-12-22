@@ -332,6 +332,7 @@ Describe 'Initialize-Winget mit vorhandenem winget (braucht Methods.ps1)' {
 Describe 'Initialize-Winget: Fix-Runde 1' {
     It 'Weg 1 mit Exit 0, aber kein winget gefunden: Weg 2 (Appx) laeuft' {
         Mock Find-WorkingWinget { $null }
+        Mock Register-WingetPackage { $false }
         Mock Install-WingetViaModule { $true }
         Mock Install-WingetViaAppx { $true }
         Mock Add-WindowsAppsToPath { }
@@ -344,17 +345,34 @@ Describe 'Initialize-Winget: Fix-Runde 1' {
         $r.Item.Message | Should Match 'Choco/Direkt'
     }
     It 'Weg 1 liefert ein nutzbares winget: Weg 2 laeuft nicht' -Skip:(-not $script:HasMethods) {
-        # erster Aufruf (vor der Einrichtung): nichts; danach: gefunden
+        # vor der Einrichtung und nach dem Registrieren (Weg 0): nichts; nach Weg 1: gefunden
         $global:PrereqFindCalls = 0
-        Mock Find-WorkingWinget { $global:PrereqFindCalls++; if ($global:PrereqFindCalls -le 1) { $null } else { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.30.320' } } }
+        Mock Find-WorkingWinget { $global:PrereqFindCalls++; if ($global:PrereqFindCalls -le 2) { $null } else { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.30.320' } } }
+        Mock Register-WingetPackage { $false }
         Mock Install-WingetViaModule { $true }
         Mock Install-WingetViaAppx { $true }
         Mock Add-WindowsAppsToPath { }
         Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
         $r = Initialize-Winget
+        Assert-MockCalled Install-WingetViaModule -Exactly 1 -Scope It
         Assert-MockCalled Install-WingetViaAppx -Exactly 0 -Scope It
         $r.Path | Should Be 'C:\fake\winget.exe'
         Remove-Variable PrereqFindCalls -Scope Global
+    }
+    It 'App Installer vorhanden, aber fuer den Benutzer nicht registriert: Registrieren genuegt, nichts wird geladen' -Skip:(-not $script:HasMethods) {
+        $global:PrereqRegistered = $false
+        Mock Find-WorkingWinget { if ($global:PrereqRegistered) { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.30.320' } } else { $null } }
+        Mock Register-WingetPackage { $global:PrereqRegistered = $true; $true }
+        Mock Install-WingetViaModule { $true }
+        Mock Install-WingetViaAppx { $true }
+        Mock Add-WindowsAppsToPath { }
+        Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        $r = Initialize-Winget
+        Assert-MockCalled Install-WingetViaModule -Exactly 0 -Scope It
+        Assert-MockCalled Install-WingetViaAppx -Exactly 0 -Scope It
+        $r.Path | Should Be 'C:\fake\winget.exe'
+        $r.Item.Status | Should Be 'Erfolgreich'
+        Remove-Variable PrereqRegistered -Scope Global
     }
     It 'wirft nie: unerwarteter Fehler wird zur Warnung' {
         Mock Find-WorkingWinget { throw 'boom' }
@@ -373,6 +391,108 @@ Describe 'Initialize-Winget: Fix-Runde 1' {
         $r.Path | Should Be 'C:\fake\winget.exe'
         $r.Item.Status | Should Be 'Manuell nötig'
         Assert-MockCalled Invoke-ProcessWithTimeout -ParameterFilter { $Arguments -eq 'source update --disable-interactivity' } -Scope It
+    }
+}
+
+Describe 'Register-WingetPackage' {
+    It 'registriert den vorhandenen App Installer ueber den Familiennamen (offizieller Weg)' {
+        Mock Invoke-PowerShellScript { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+        Register-WingetPackage | Should Be $true
+        Assert-MockCalled Invoke-PowerShellScript -Exactly 1 -Scope It -ParameterFilter {
+            $Script -like '*Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe*'
+        }
+    }
+    It 'kein App Installer da (Fehler) oder Zeitueberschreitung -> $false' {
+        Mock Invoke-PowerShellScript { @{ ExitCode = 1; TimedOut = $false; Output = 'nicht gefunden' } }
+        Register-WingetPackage | Should Be $false
+        Mock Invoke-PowerShellScript { @{ ExitCode = -1; TimedOut = $true; Output = '' } }
+        Register-WingetPackage | Should Be $false
+    }
+}
+
+Describe 'Install-WingetViaAppx (Weg 2: App Installer samt Abhaengigkeiten aus der winget-Veroeffentlichung)' {
+    # nachgebaute Abhaengigkeiten-ZIP: je Architektur ein Ordner, wie in DesktopAppInstaller_Dependencies.zip
+    function New-FakeDependencyZip([string]$Destination) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $src = Join-Path $TestDrive ('dep-' + [guid]::NewGuid().ToString('N'))
+        foreach ($a in 'x64', 'x86', 'arm64') {
+            New-Item -ItemType Directory -Path (Join-Path $src $a) -Force | Out-Null
+            foreach ($n in 'Microsoft.VCLibs.140.00', 'Microsoft.VCLibs.140.00.UWPDesktop', 'Microsoft.WindowsAppRuntime.1.8') {
+                Set-Content -LiteralPath (Join-Path $src "$a\${n}_1.0_$a.appx") -Value 'x'
+            }
+        }
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+        [IO.Compression.ZipFile]::CreateFromDirectory($src, $Destination)
+    }
+    $script:Urls = New-Object System.Collections.ArrayList
+    $script:Timeouts = New-Object System.Collections.ArrayList
+    $script:AppxScripts = New-Object System.Collections.ArrayList
+    BeforeEach { $script:Urls.Clear(); $script:Timeouts.Clear(); $script:AppxScripts.Clear(); $script:FailUrl = '' }
+    Mock Get-SystemArchitecture { 'x64' }
+    Mock Get-WingetLicenseUrl { 'https://github.com/microsoft/winget-cli/releases/download/v1.30.320/abc_License1.xml' }
+    Mock Invoke-FileDownload {
+        [void]$script:Urls.Add($Url); [void]$script:Timeouts.Add($TimeoutSec)
+        if ($script:FailUrl -and $Url -like $script:FailUrl) { return @{ Ok = $false; Reason = 'offline' } }
+        if ($Url -like '*.zip') { New-FakeDependencyZip $Destination } else { Set-Content -LiteralPath $Destination -Value 'x' }
+        @{ Ok = $true; Reason = '' }
+    }
+    Mock Invoke-PowerShellScript { [void]$script:AppxScripts.Add($Script); @{ ExitCode = 0; TimedOut = $false; Output = '' } }
+
+    It 'laedt App Installer und Abhaengigkeiten derselben Veroeffentlichung, kein UI.Xaml' {
+        Install-WingetViaAppx | Should Be $true
+        ($script:Urls -like '*github.com/microsoft/winget-cli/releases/latest/download/DesktopAppInstaller_Dependencies.zip').Count | Should Be 1
+        ($script:Urls -like '*github.com/microsoft/winget-cli/releases/latest/download/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle').Count | Should Be 1
+        ($script:Urls -like '*UI.Xaml*').Count | Should Be 0
+    }
+    It 'laesst grossen Downloads genug Zeit (zusammen ueber 300 MB)' {
+        [void](Install-WingetViaAppx)
+        @($script:Timeouts | Where-Object { $_ -lt 1800 }).Count | Should Be 1   # nur die kleine Lizenzdatei
+    }
+    It 'installiert mit allen Abhaengigkeiten der eigenen Architektur und der Lizenz' {
+        [void](Install-WingetViaAppx)
+        $s = $script:AppxScripts -join "`n"
+        $s | Should Match 'Add-AppxPackage'
+        $s | Should Match 'Add-AppxProvisionedPackage'
+        foreach ($n in 'Microsoft.VCLibs.140.00_1.0_x64.appx', 'Microsoft.VCLibs.140.00.UWPDesktop_1.0_x64.appx', 'Microsoft.WindowsAppRuntime.1.8_1.0_x64.appx', 'License1.xml') {
+            $s | Should Match ([regex]::Escape($n))
+        }
+        $s | Should Not Match '_arm64\.appx'
+        $s | Should Not Match '_x86\.appx'
+    }
+    It 'das erzeugte Skript ist gueltiges PowerShell (auch ohne Lizenz und Abhaengigkeiten)' {
+        [void](Install-WingetViaAppx)
+        $script:FailUrl = '*Dependencies.zip'
+        Mock Get-WingetLicenseUrl { $null }
+        Install-WingetViaAppx | Should Be $true
+        $script:AppxScripts.Count | Should Be 2
+        foreach ($s in $script:AppxScripts) {
+            $errs = $null; [void][Management.Automation.PSParser]::Tokenize($s, [ref]$errs)
+            @($errs).Count | Should Be 0
+        }
+    }
+    It 'App Installer nicht ladbar -> $false, nichts wird installiert' {
+        $script:FailUrl = '*.msixbundle'
+        Install-WingetViaAppx | Should Be $false
+        $script:AppxScripts.Count | Should Be 0
+    }
+    It 'Installation scheitert -> $false; der Temp-Ordner wird aufgeraeumt' {
+        Mock Invoke-PowerShellScript { @{ ExitCode = 1; TimedOut = $false; Output = '0x80073CF3' } }
+        $before = @(Get-ChildItem -LiteralPath (Join-Path $env:TEMP 'ReinstallScript') -Filter 'prereq-*' -Directory -ErrorAction SilentlyContinue).Count
+        Install-WingetViaAppx | Should Be $false
+        @(Get-ChildItem -LiteralPath (Join-Path $env:TEMP 'ReinstallScript') -Filter 'prereq-*' -Directory -ErrorAction SilentlyContinue).Count | Should Be $before
+    }
+}
+
+Describe 'Get-WingetLicenseUrl' {
+    It 'findet die Lizenzdatei in der neuesten Veroeffentlichung' {
+        Mock Get-WebText { '{"assets":[{"name":"x.txt","browser_download_url":"https://github.com/a"},{"name":"0a1b_License1.xml","browser_download_url":"https://github.com/microsoft/winget-cli/releases/download/v1/0a1b_License1.xml"}]}' }
+        Get-WingetLicenseUrl | Should Be 'https://github.com/microsoft/winget-cli/releases/download/v1/0a1b_License1.xml'
+    }
+    It 'offline oder unerwartete Antwort -> $null, wirft nie' {
+        Mock Get-WebText { throw 'offline' }
+        Get-WingetLicenseUrl | Should BeNullOrEmpty
+        Mock Get-WebText { '<html>' }
+        Get-WingetLicenseUrl | Should BeNullOrEmpty
     }
 }
 
