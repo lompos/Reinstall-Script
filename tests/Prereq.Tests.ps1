@@ -211,40 +211,44 @@ Describe 'Invoke-PowerShellScript' {
 }
 
 Describe 'Invoke-HttpProbe' {
+    function Start-SilentServer {
+        # Server, der nie antwortet. Belegt gerade ein anderes Programm den Port, den nächsten versuchen.
+        param([int]$Port = (20000 + (Get-Random -Maximum 20000)))
+        for ($i = 0; ; $i++) {
+            $url = 'http://localhost:{0}/' -f ($Port + $i)
+            $l = New-Object System.Net.HttpListener
+            $l.Prefixes.Add($url)
+            try { $l.Start(); return @{ Listener = $l; Url = $url } } catch { $l.Close(); if ($i -ge 20) { throw } }
+        }
+    }
     It 'nicht aufloesbarer Host: Ok=false mit Fehlertext, kein Wurf' {
         $r = Invoke-HttpProbe -Url 'https://nonexistent.invalid/' -TimeoutSec 5
         $r.Ok | Should Be $false
         $r.Error | Should Not BeNullOrEmpty
     }
     It 'haengender Server: hartes Timeout' {
-        $port = 49000 + (Get-Random -Maximum 900)
-        $l = New-Object System.Net.HttpListener
-        $l.Prefixes.Add("http://localhost:$port/")
-        $l.Start()
+        $server = Start-SilentServer
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $r = Invoke-HttpProbe -Url "http://localhost:$port/" -TimeoutSec 1
+            $r = Invoke-HttpProbe -Url $server.Url -TimeoutSec 1
             $sw.Stop()
             $r.Ok | Should Be $false
             $r.Error | Should Be 'Timeout'
             ($sw.Elapsed.TotalSeconds -lt 5) | Should Be $true
-        } finally { $l.Stop(); $l.Close() }
+        } finally { $server.Listener.Close() }
     }
     It 'haengender Server: die Anzeige laeuft weiter, Strg+C wirkt sofort' {
-        $port = 49000 + (Get-Random -Maximum 900)
-        $l = New-Object System.Net.HttpListener
-        $l.Prefixes.Add("http://localhost:$port/")
-        $l.Start()
+        $server = Start-SilentServer
         $script:ticks = 0
         $Script:MainTick = { $script:ticks++; $script:ticks -ge 3 }
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $r = Invoke-HttpProbe -Url "http://localhost:$port/" -TimeoutSec 8
+            $r = Invoke-HttpProbe -Url $server.Url -TimeoutSec 8
             $r.Ok | Should Be $false
             $r.Error | Should Be 'Abgebrochen'
             $script:ticks | Should Be 3
             ($sw.Elapsed.TotalSeconds -lt 4) | Should Be $true
-        } finally { $Script:MainTick = $null; $l.Stop(); $l.Close() }
+        } finally { $Script:MainTick = $null; $server.Listener.Close() }
     }
 }
 
