@@ -394,6 +394,55 @@ Describe 'Initialize-Winget: Fix-Runde 1' {
     }
 }
 
+Describe 'Initialize-Winget: liefert die Paketquelle wirklich Daten?' {
+    # nachgebautes winget: merkt sich alle Aufrufe; 'show' antwortet, solange die Quelle defekt ist, mit 0x8A15000F
+    $script:WgCalls = New-Object System.Collections.ArrayList
+    $script:WgBroken = $false; $script:WgResetHelps = $true; $script:WgShowExit = 0
+    BeforeEach { $script:WgCalls.Clear(); $script:WgBroken = $false; $script:WgResetHelps = $true; $script:WgShowExit = 0 }
+    Mock Find-WorkingWinget { @{ Path = 'C:\fake\winget.exe'; Version = [version]'1.30.320' } }
+    Mock Add-WindowsAppsToPath { }
+    Mock Invoke-ProcessWithTimeout {
+        [void]$script:WgCalls.Add($Arguments)
+        if ($Arguments -like 'source reset*' -and $script:WgResetHelps) { $script:WgBroken = $false }
+        if ($Arguments -like 'show *') { return @{ ExitCode = $(if ($script:WgBroken) { -1978335217 } else { $script:WgShowExit }); TimedOut = $false; Output = '' } }
+        @{ ExitCode = 0; TimedOut = $false; Output = 'Cancelled' }   # 'source update' meldet auch bei defekter Quelle Exit 0
+    }
+
+    It 'Quelle ok: eine Abfrage, kein Zuruecksetzen' -Skip:(-not $script:HasMethods) {
+        $r = Initialize-Winget
+        $r.Item.Status | Should Be 'Erfolgreich'
+        @($script:WgCalls | Where-Object { $_ -like 'show * --source winget *' }).Count | Should Be 1
+        @($script:WgCalls | Where-Object { $_ -like 'source reset*' }).Count | Should Be 0
+    }
+    It '"kein Paket gefunden" heisst: die Quelle hat Daten' -Skip:(-not $script:HasMethods) {
+        $script:WgShowExit = -1978335212
+        (Initialize-Winget).Item.Status | Should Be 'Erfolgreich'
+        @($script:WgCalls | Where-Object { $_ -like 'source reset*' }).Count | Should Be 0
+    }
+    It 'Quelle defekt, obwohl "source update" Exit 0 meldet: alle Quellen zuruecksetzen, neu laden, erneut pruefen' -Skip:(-not $script:HasMethods) {
+        $script:WgBroken = $true
+        $r = Initialize-Winget
+        $r.Item.Status | Should Be 'Erfolgreich'
+        # nie mit --name: danach fehlt die Quelle ganz (auf einem GitHub-Runner nachgestellt)
+        @($script:WgCalls | Where-Object { $_ -eq 'source reset --force --disable-interactivity' }).Count | Should Be 1
+        @($script:WgCalls | Where-Object { $_ -like 'source update*' }).Count | Should Be 2
+        @($script:WgCalls | Where-Object { $_ -like 'show *' }).Count | Should Be 2
+    }
+    It 'Quelle bleibt defekt: Warnung mit Grund, winget wird je Programm trotzdem versucht' -Skip:(-not $script:HasMethods) {
+        $script:WgBroken = $true; $script:WgResetHelps = $false
+        $r = Initialize-Winget
+        $r.Item.Status | Should Be 'Manuell nötig'
+        $r.Item.Message | Should Match 'Paketquelle'
+        $r.Item.Critical | Should Be $false
+        $r.Path | Should Be 'C:\fake\winget.exe'
+    }
+    It 'DryRun: nur Hinweis, weder Update noch Zuruecksetzen' -Skip:(-not $script:HasMethods) {
+        $script:WgBroken = $true
+        [void](Initialize-Winget -DryRun)
+        @($script:WgCalls | Where-Object { $_ -like 'source *' }).Count | Should Be 0
+    }
+}
+
 Describe 'Register-WingetPackage' {
     It 'registriert den vorhandenen App Installer ueber den Familiennamen (offizieller Weg)' {
         Mock Invoke-PowerShellScript { @{ ExitCode = 0; TimedOut = $false; Output = '' } }

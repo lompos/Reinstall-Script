@@ -469,6 +469,29 @@ function Install-WingetViaAppx {
   }
 }
 
+function Test-WingetSource {
+  <# Liefert die winget-Quelle wirklich Paketdaten? 'source update' meldet auch dann Exit 0, wenn nichts geladen wurde,
+     deshalb zaehlt nur eine echte Abfrage. "Kein Paket gefunden" heisst: die Daten sind da. Rueckgabe: @{ Ok; Detail } #>
+  param([Parameter(Mandatory)][string]$WingetPath)
+  $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments 'show --id Microsoft.AppInstaller --exact --source winget --accept-source-agreements --disable-interactivity' -TimeoutSec 120
+  if ($r.TimedOut) { return @{ Ok = $false; Detail = 'Zeitüberschreitung' } }
+  if ($r.ExitCode -eq 0) { return @{ Ok = $true; Detail = '' } }
+  $info = Get-ExitCodeInfo -ExitCode $r.ExitCode
+  return @{ Ok = ($info.Result -eq 'NotFound'); Detail = $info.Message }
+}
+
+function Update-WingetSource {
+  <# Quellen aktualisieren. Rueckgabe: Zusatz fuer die Meldung ('' = ohne Auffaelligkeit).
+     'source update' kennt --accept-source-agreements nicht (winget 1.30: Exit -1978335230); die Quellvereinbarungen werden
+     bei show/list/download/install akzeptiert. #>
+  param([Parameter(Mandatory)][string]$WingetPath)
+  $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments 'source update --disable-interactivity' -TimeoutSec 120
+  Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  if ($r.TimedOut) { return ' (Quellen-Update: Zeitüberschreitung)' }
+  if ($r.ExitCode -ne 0) { return (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
+  return ''
+}
+
 function Initialize-Winget {
   <# Findet winget oder richtet es ein. Rueckgabe: @{ Item; Path; Version }; Path = $null, wenn nicht herstellbar.
      Zu alt = unter 1.8 (kein 'winget download'): Einrichtungsversuch, bei Misserfolg bleibt das alte winget nutzbar
@@ -548,12 +571,20 @@ function Initialize-WingetCore {
   if ($DryRun) {
     $suffix = ' gefunden'
   } else {
-    # 'source update' kennt --accept-source-agreements nicht (winget 1.30: Exit -1978335230); die Quellvereinbarungen
-    # werden bei list/download/install akzeptiert.
-    $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity' -TimeoutSec 120
-    Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
-    if ($r.TimedOut) { $suffix = ' (Quellen-Update: Zeitüberschreitung)' }
-    elseif ($r.ExitCode -ne 0) { $suffix = (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
+    $suffix = Update-WingetSource -WingetPath $result.Path
+    $src = Test-WingetSource -WingetPath $result.Path
+    if (-not $src.Ok) {
+      # alle Quellen auf Standard zuruecksetzen. Nie mit --name winget: danach fehlt die Quelle ganz.
+      Write-Log -Message ('winget-Paketquelle liefert keine Daten ({0}) - setze die Quellen zurück' -f $src.Detail) -Level Warn
+      $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source reset --force --disable-interactivity' -TimeoutSec 120
+      Write-Log -Message ('winget source reset: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+      $suffix = Update-WingetSource -WingetPath $result.Path
+      $src = Test-WingetSource -WingetPath $result.Path
+    }
+    if (-not $src.Ok) {
+      $suffix = ''
+      $result.Item = New-PrereqItem -Name $name -Status 'Manuell nötig' -Progress 100 -Message ('Warnung: winget {0} läuft, aber seine Paketquelle antwortet nicht ({1}) – wird je Programm erneut versucht, sonst Choco/Direkt' -f $result.Version, $src.Detail)
+    }
   }
   if ($null -eq $result.Item) {
     $msg = ('winget {0}' -f $result.Version) + $suffix
