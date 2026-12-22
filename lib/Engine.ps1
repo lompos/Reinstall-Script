@@ -466,7 +466,7 @@ function Wait-InstallerIdle {
 }
 
 function Test-EngineInstalledMeanwhile {
-  # Nach einer Wartezeit: hat die andere Installation genau dieses Programm eingerichtet? Nur lesend, wirft nie.
+  # Ist genau dieses Programm inzwischen da (nach einer Wartezeit oder nach einer Fehlermeldung)? Nur lesend, wirft nie.
   param($State, $Item)
   try {
     $id = ([string]$Item.Program.WingetId).Trim()
@@ -519,7 +519,15 @@ function Invoke-QueuedInstall {
       Remove-EngineItemDir -State $State -Key $key
     }
     if ($State.Cancel) { $item.Reason = 'Abgebrochen'; $item.Message = 'Abgebrochen'; $item.Status = 'Fehlgeschlagen'; return }
+    # Manche Installer melden einen Fehler, obwohl das Programm danach installiert ist (z. B. Roblox): nicht noch einmal installieren
+    $note = ''
+    if ($null -ne $res -and [string]$res.Result -eq 'Failed' -and (Test-EngineInstalledMeanwhile -State $State -Item $item)) {
+      $note = 'installiert, trotz Meldung: {0}' -f $res.Message
+      Write-Log -Message ('{0}: {1}' -f $key, $note)
+      $res = [pscustomobject]@{ Result = 'Success'; Retry = $false; Reboot = [bool]$res.Reboot; Message = $note; ExitCode = $res.ExitCode }
+    }
     Set-InstallOutcome -State $State -Item $item -Job $Job -Result $res
+    if ($note) { $item.Message = $note }
   } catch {
     $msg = Get-EngineErrorText $_.Exception
     Write-Log -Level Error -Message ('{0}: Fehler im Installations-Worker: {1}' -f $key, $msg)

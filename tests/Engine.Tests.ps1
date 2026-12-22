@@ -944,6 +944,31 @@ Describe 'Invoke-InstallWorker' {
       Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
     }
   }
+  Context 'Installer meldet einen Fehler' {
+    # Roblox: Der Installer endet mit Absturz oder Code 7, obwohl das Programm danach installiert ist
+    Mock Test-InstallerBusy { $null }
+    Mock Invoke-InstallJob { New-Result -Result 'Failed' -Retry $true -Message 'Installer ist abgestürzt (0xC0000409)' -ExitCode -1073740791 }
+    It 'das Programm ist trotzdem da -> Erfolgreich mit Hinweis, kein weiterer Versuch' {
+      Mock Test-WingetPackageListed { $true }
+      $s = New-TestState -Lines @('Roblox.Roblox # Roblox')
+      Set-Queued -State $s -Key 'roblox.roblox'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $it = $s.Items['roblox.roblox']
+      $it.Status | Should Be 'Erfolgreich'; $it.Retry | Should Be $false; [string]$it.Reason | Should Be ''
+      $it.Message | Should Match 'abgestürzt'
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly
+    }
+    It 'das Programm fehlt wirklich -> Fehlgeschlagen, Wiederholung am Ende' {
+      Mock Test-WingetPackageListed { $false }
+      $s = New-TestState -Lines @('Roblox.Roblox # Roblox')
+      Set-Queued -State $s -Key 'roblox.roblox'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $it = $s.Items['roblox.roblox']
+      $it.Status | Should Be 'Fehlgeschlagen'; $it.Retry | Should Be $true; $it.Reason | Should Match 'abgestürzt'
+    }
+  }
   Context 'ohne Wartezeit keine zusätzliche Prüfung' {
     It 'ohne Wartezeit keine zusätzliche Prüfung' {
       Mock Test-InstallerBusy { $null }
