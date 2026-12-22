@@ -48,6 +48,17 @@ Describe 'Initialize-Log / Write-Log' {
   $env:REINSTALL_LOG = $oldLog
 }
 
+Describe 'Format-ToolOutput (Programmausgabe fürs Log)' {
+  It 'macht eine Zeile daraus, ohne Leerzeilen und ohne das Fortschritts-Gemale von winget' {
+    $out = "Updating source: winget...`r`n`r`n   - `r`n   \\ `r`n   | `r`n   / `r`n  $([char]0x2588)$([char]0x2588)$([char]0x2592)  60%`r`nDone`r`n"
+    Format-ToolOutput -Text $out | Should Be 'Updating source: winget... | Done'
+  }
+  It 'kommt mit leerer Ausgabe zurecht' {
+    Format-ToolOutput -Text $null | Should Be ''
+    Format-ToolOutput -Text "  `r`n" | Should Be ''
+  }
+}
+
 Describe 'Invoke-ProcessWithTimeout' {
   It 'liefert Exit-Code und Ausgabe' {
     $r = Invoke-ProcessWithTimeout -FilePath 'powershell.exe' -Arguments '-NoProfile -Command "Write-Output hallo; exit 3"' -TimeoutSec 30

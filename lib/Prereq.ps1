@@ -287,9 +287,9 @@ function Sync-SystemTime {
   try { Start-Service -Name 'w32time' -ErrorAction Stop } catch { Write-Log -Message ('w32time-Start: {0}' -f $_.Exception.Message) -Level Warn }
   $w32tm = Join-Path $env:windir 'System32\w32tm.exe'
   $r1 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/config /manualpeerlist:time.windows.com,0x9 /syncfromflags:manual /update' -TimeoutSec 30
-  Write-Log -Message ('w32tm /config: Exit {0} {1}' -f $r1.ExitCode, ([string]$r1.Output).Trim())
+  Write-Log -Message ('w32tm /config: Exit {0} {1}' -f $r1.ExitCode, (Format-ToolOutput $r1.Output))
   $r2 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/resync /force' -TimeoutSec 60
-  Write-Log -Message ('w32tm /resync: Exit {0} {1}' -f $r2.ExitCode, ([string]$r2.Output).Trim())
+  Write-Log -Message ('w32tm /resync: Exit {0} {1}' -f $r2.ExitCode, (Format-ToolOutput $r2.Output))
 
   $remote2 = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
   if ($null -ne $remote2) {
@@ -393,7 +393,7 @@ function Register-WingetPackage {
      Offizieller Microsoft-Befehl dafuer, laedt nichts. Rueckgabe: [bool] (Exit 0). #>
   Write-Log -Message 'winget: Weg 0 - vorhandenen App Installer für diesen Benutzer registrieren'
   $r = Invoke-PowerShellScript -Script 'Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -TimeoutSec 180
-  Write-Log -Message ('winget Weg 0: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  Write-Log -Message ('winget Weg 0: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
   return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
 }
 
@@ -411,7 +411,7 @@ Repair-WinGetPackageManager -AllUsers -Latest
 '@
   Write-Log -Message 'winget: Weg 1 - Modul Microsoft.WinGet.Client + Repair-WinGetPackageManager'
   $r = Invoke-PowerShellScript -Script $script -TimeoutSec 900
-  Write-Log -Message ('winget Weg 1: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  Write-Log -Message ('winget Weg 1: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
   return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
 }
 
@@ -480,7 +480,7 @@ function Install-WingetViaAppx {
       'if (-not $ok) { exit 1 }'
     ) -join "`r`n"
     $r = Invoke-PowerShellScript -Script $script -TimeoutSec 900
-    Write-Log -Message ('winget Weg 2: {0} Abhängigkeiten, Lizenz {1}: Exit {2}, Timeout {3}: {4}' -f $deps.Count, [bool]$license, $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+    Write-Log -Message ('winget Weg 2: {0} Abhängigkeiten, Lizenz {1}: Exit {2}, Timeout {3}: {4}' -f $deps.Count, [bool]$license, $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
     return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
   } catch {
     Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn
@@ -507,7 +507,7 @@ function Update-WingetSource {
      bei show/list/download/install akzeptiert. #>
   param([Parameter(Mandatory)][string]$WingetPath)
   $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments 'source update --disable-interactivity' -TimeoutSec 120
-  Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
   if ($r.TimedOut) { return ' (Quellen-Update: Zeitüberschreitung)' }
   if ($r.ExitCode -ne 0) { return (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
   return ''
@@ -598,7 +598,7 @@ function Initialize-WingetCore {
       # alle Quellen auf Standard zuruecksetzen. Nie mit --name winget: danach fehlt die Quelle ganz.
       Write-Log -Message ('winget-Paketquelle liefert keine Daten ({0}) - setze die Quellen zurück' -f $src.Detail) -Level Warn
       $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source reset --force --disable-interactivity' -TimeoutSec 120
-      Write-Log -Message ('winget source reset: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+      Write-Log -Message ('winget source reset: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
       $suffix = Update-WingetSource -WingetPath $result.Path
       $src = Test-WingetSource -WingetPath $result.Path
     }
@@ -646,7 +646,7 @@ Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://com
 '@
   $r = $null
   try { $r = Invoke-PowerShellScript -Script $script -TimeoutSec 600 } catch { Write-Log -Message ('Chocolatey-Installation: {0}' -f $_.Exception.Message) -Level Warn }
-  if ($r) { Write-Log -Message ('Chocolatey-Installation: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim()) }
+  if ($r) { Write-Log -Message ('Chocolatey-Installation: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output)) }
   if (Test-Path -LiteralPath $exe) {
     $result.Path = $exe
     $env:ChocolateyInstall = Join-Path $env:ProgramData 'chocolatey'

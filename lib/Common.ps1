@@ -45,6 +45,12 @@ function Write-Log {
   }
 }
 
+function Format-ToolOutput {
+  # Programmausgabe fuers Log: eine Zeile, ohne Leerzeilen und ohne die Zeichen, mit denen winget seinen Fortschritt malt
+  param([AllowNull()][AllowEmptyString()][string]$Text)
+  return (@($Text -split '[\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '[\p{L}\p{N}]' -and $_ -notmatch '[\u2580-\u259F]' }) -join ' | ')
+}
+
 # ---------------------------------------------------------------- Prozess mit Timeout
 
 function Invoke-MainTick {
