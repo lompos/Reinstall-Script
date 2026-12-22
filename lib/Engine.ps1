@@ -34,7 +34,7 @@ function New-EngineItem {
      (Job liegt in der Warteschlange bzw. beim Installations-Worker) und RetryAny (in diesem Versuch war mindestens eine
      Methode wiederholbar gescheitert - ueber die Kette gesammelt, damit ein spaeterer deterministischer Fehler es nicht
      ueberschreibt) sowie WingetInstallTried (nach scheiterndem winget-'local'-Job wurde in diesem Versuch schon ein
-     'winget install' eingereiht). #>
+     'winget install' eingereiht) und Reasons (Gruende aller in diesem Versuch gescheiterten Methoden). #>
   param([Parameter(Mandatory)]$Program, [int]$MaxAttempts = 3)
   $key = [string]$Program.Key
   $name = [string]$Program.Name
@@ -42,7 +42,7 @@ function New-EngineItem {
   return [hashtable]::Synchronized(@{
       Key = $key; Name = $name; Status = 'Wartend'; Progress = 0; Method = ''; Attempt = 1; MaxAttempts = $MaxAttempts; Message = ''
       Program = $Program; Chain = $null; ChainIndex = 0; Reason = ''; Reboot = $false; Retry = $false; ManualUrl = ''; HandedOver = $false
-      RetryAny = $false; WingetInstallTried = $false
+      RetryAny = $false; WingetInstallTried = $false; Reasons = [string[]]@()
     })
 }
 
@@ -88,6 +88,7 @@ function New-SyncState {
       RebootRequired   = $false
       StartTime        = (Get-Date)
       Note             = ''
+      BusyIgnored      = [string[]]@()   # Prozesse, auf die in diesem Batch schon vergeblich gewartet wurde
       Engine           = $null
       ChocoInitDone    = $false
     })
@@ -168,6 +169,14 @@ function Remove-EngineItemDir {
   } catch { }
 }
 
+function Add-EngineReason {
+  # Grund einer gescheiterten Methode merken. Rueckgabe: die Gruende aller Methoden dieses Versuchs - sonst stuende am Ende
+  # nur der letzte da (bei einer falschen winget-ID z. B. "Chocolatey: kein Paket gefunden").
+  param($Item, [string]$Reason)
+  $Item.Reasons = [string[]]@(@($Item.Reasons) + $Reason | Where-Object { $_ } | Select-Object -Unique)
+  return ($Item.Reasons -join '; ')
+}
+
 function Set-EngineItemFailed {
   <# Misserfolg des Versuchs ($Retry = ueber die ganze Kette gesammelt, nicht nur das letzte Ergebnis). Wiederholbar und
      Versuche uebrig -> Fehlgeschlagen (Invoke-Run wiederholt). Sonst ist das der letzte Versuch dieses Programms
@@ -231,7 +240,10 @@ function Set-InstallOutcome {
   # Scheitert der aus dem winget-Manifest gebaute lokale Installer (Kind 'local'), versucht es der Reihe nach einmal
   # 'winget install' fuer dieselbe Paket-ID (eigene Pruefungen/Abhaengigkeiten von winget), bevor die Kette weitergeht oder
   # der Versuch wiederholt wird. Einmal je Item und Versuch (WingetInstallTried, wird mit RetryAny zurueckgesetzt).
-  if ($method -eq 'winget' -and [string]$Job.Kind -eq 'local' -and -not [bool]$Item.WingetInstallTried -and
+  # Nicht nach Zeitueberschreitung (derselbe haengende Installer wuerde die Warteschlange noch einmal so lange blockieren),
+  # Abbruch durch den Benutzer oder voller Platte.
+  $pointless = ($msg -eq 'Timeout') -or (@('Cancelled', 'DiskFull') -contains $kind)
+  if ($method -eq 'winget' -and [string]$Job.Kind -eq 'local' -and -not $pointless -and -not [bool]$Item.WingetInstallTried -and
       -not [string]::IsNullOrWhiteSpace([string]$Job.PackageId) -and -not $State.Cancel) {
     $Item.WingetInstallTried = $true
     $fallback = New-InstallJob -Key ([string]$Item.Key) -Method 'winget' -Kind 'winget-install' -AsLimitedUser ([bool]$Job.AsLimitedUser) -PackageId ([string]$Job.PackageId)
@@ -242,6 +254,7 @@ function Set-InstallOutcome {
     $State.InstallQueue.Enqueue($fallback)
     return
   }
+  $all = Add-EngineReason -Item $Item -Reason $reason
   $final = ([int]$Item.Attempt -ge [int]$Item.MaxAttempts)
   # weiter mit der naechsten Methode: NotFound/Failed ohne Retry immer; im letzten Versuch auch wiederholbare Fehler
   # (es gibt keine Wiederholung mehr, also soll die Kette noch ausgeschoepft werden)
@@ -254,7 +267,7 @@ function Set-InstallOutcome {
     Write-Log -Message ('{0}: {1} - weiter mit {2}' -f $Item.Key, $reason, $chain[$next])
     return
   }
-  Set-EngineItemFailed -State $State -Item $Item -Reason $reason -Retry ([bool]$Item.RetryAny)
+  Set-EngineItemFailed -State $State -Item $Item -Reason $all -Retry ([bool]$Item.RetryAny)
 }
 
 # ---------------------------------------------------------------- Download-Worker (im Pool)
@@ -332,8 +345,8 @@ function Invoke-ProgramWorker {
       return
     }
 
-    if ($idx -eq 0) { $item.RetryAny = $false; $item.WingetInstallTried = $false }   # neuer Durchlauf der Kette (neuer Versuch)
-    $lastReason = ''; $anyRetry = [bool]$item.RetryAny
+    if ($idx -eq 0) { $item.RetryAny = $false; $item.WingetInstallTried = $false; $item.Reasons = [string[]]@() }   # neuer Durchlauf der Kette (neuer Versuch)
+    $lastReason = ''; $allReasons = ''; $anyRetry = [bool]$item.RetryAny
     for ($i = $idx; $i -lt $chain.Count; $i++) {
       if ($State.Cancel) { return }
       $m = $chain[$i]
@@ -345,7 +358,7 @@ function Invoke-ProgramWorker {
         $job = [hashtable]$r.Job
         $job['Key'] = $Key
         if (-not $job['Method']) { $job['Method'] = $m }
-        $item.Progress = 100; $item.Message = ''; $item.HandedOver = $true
+        $item.Progress = 100; $item.Message = 'geladen, wartet auf Installation'; $item.HandedOver = $true
         $State.InstallQueue.Enqueue($job)   # ab hier gehoert das Item dem Installations-Worker
         Write-Log -Message ('{0}: geladen via {1} ({2}) - in der Warteschlange' -f $Key, $m, $job['Kind'])
         return
@@ -353,12 +366,13 @@ function Invoke-ProgramWorker {
       $stepRetry = $true; $lastReason = 'Kein Ergebnis'
       if ($null -ne $r) { $stepRetry = [bool]$r.Retry; $lastReason = [string]$r.Reason }
       if (-not $lastReason) { $lastReason = '{0}: unbekannter Fehler' -f $m }
+      $allReasons = Add-EngineReason -Item $item -Reason $lastReason
       # Wiederholbarkeit sammeln: ein spaeterer deterministischer Fehler (z. B. choco: kein Paket) darf sie nicht loeschen
       $anyRetry = ($anyRetry -or $stepRetry); $item.RetryAny = $anyRetry
       Remove-EngineItemDir -State $State -Key $Key   # Reste dieser Methode nicht liegen lassen
       if ($i + 1 -lt $chain.Count) { $item.Message = '{0} - weiter mit {1}' -f $lastReason, $chain[$i + 1] }
     }
-    Set-EngineItemFailed -State $State -Item $item -Reason $lastReason -Retry $anyRetry
+    Set-EngineItemFailed -State $State -Item $item -Reason $allReasons -Retry $anyRetry
   } catch {
     $msg = Get-EngineErrorText $_.Exception
     Write-Log -Level Error -Message ('{0}: Fehler im Download-Worker: {1}' -f $Key, $msg)
@@ -384,7 +398,9 @@ function Initialize-EngineChoco {
 }
 
 function Wait-InstallerIdle {
-  # Laeuft ein anderer Installer: in Schritten von BusyWaitStepSec (10) bis BusyWaitMaxSec (300) warten, dann trotzdem
+  <# Laeuft ein anderer Installer: in Schritten von BusyWaitStepSec (10) bis BusyWaitMaxSec (300) warten, dann trotzdem.
+     Was die Hoechstwartezeit ueberdauert (z. B. ein Dauerprozess mit "setup" im Namen), wird fuer den Rest des Batches
+     ignoriert, sonst wuerde es jedes einzelne Programm so lange aufhalten. Rueckgabe: gewartete Sekunden. #>
   param($State, $Item)
   $max = [double](Get-EngineOption -State $State -Name 'BusyWaitMaxSec' -Default 300)
   $step = [double](Get-EngineOption -State $State -Name 'BusyWaitStepSec' -Default 10)
@@ -392,10 +408,11 @@ function Wait-InstallerIdle {
   $waited = 0.0
   while (-not $State.Cancel) {
     $busy = $null
-    try { $busy = Test-InstallerBusy } catch { $busy = $null }
+    try { $busy = Test-InstallerBusy -Ignore @($State.BusyIgnored) } catch { $busy = $null }
     if (-not $busy) { break }
     if ($waited -ge $max) {
-      Write-Log -Level Warn -Message ('{0}: {1} nach {2} s noch aktiv - installiere trotzdem' -f $Item.Key, $busy, $waited)
+      $State.BusyIgnored = [string[]]@(@($State.BusyIgnored) + $busy | Where-Object { $_ })
+      Write-Log -Level Warn -Message ('{0}: {1} nach {2} s noch aktiv - installiere trotzdem und warte darauf nicht mehr' -f $Item.Key, $busy, $waited)
       break
     }
     if ($waited -eq 0) { Write-Log -Message ('{0}: warte auf andere Installation ({1})' -f $Item.Key, $busy) }
@@ -405,6 +422,17 @@ function Wait-InstallerIdle {
     $waited += $step
   }
   $Item.Message = ''
+  return $waited
+}
+
+function Test-EngineInstalledMeanwhile {
+  # Nach einer Wartezeit: hat die andere Installation genau dieses Programm eingerichtet? Nur lesend, wirft nie.
+  param($State, $Item)
+  try {
+    $id = ([string]$Item.Program.WingetId).Trim()
+    if ($id -and [string]$State.Tools.Winget) { return (Test-WingetPackageListed -WingetPath ([string]$State.Tools.Winget) -PackageId $id) }
+    return ($null -ne (Test-ProgramInstalled -Program $Item.Program -Inventory (Get-InstalledInventory -WingetPath $null -ChocoPath $null)))
+  } catch { return $false }
 }
 
 function Invoke-QueuedInstall {
@@ -426,8 +454,15 @@ function Invoke-QueuedInstall {
       return
     }
     if ([string]$Job.Kind -eq 'choco-install') { Initialize-EngineChoco -State $State -Item $item }
-    Wait-InstallerIdle -State $State -Item $item
+    $waited = Wait-InstallerIdle -State $State -Item $item
     if ($State.Cancel) { return }
+    if ($waited -gt 0 -and (Test-EngineInstalledMeanwhile -State $State -Item $item)) {
+      Remove-EngineItemDir -State $State -Key $key
+      $item.Reason = ''; $item.Retry = $false; $item.Message = 'in der Zwischenzeit installiert'
+      $item.Status = 'Bereits installiert'
+      Write-Log -Message ('{0}: während des Wartens anderweitig installiert' -f $key)
+      return
+    }
     $timeout = [int](Get-EngineOption -State $State -Name 'InstallTimeoutSec' -Default 1200)
     $res = $null
     Add-EngineTrace -State $State -Kind 'start' -Key $key
@@ -551,6 +586,7 @@ function Invoke-Batch {
     $it.Status = 'Wartend'
   }
   $State.BatchDone = $false
+  $State.BusyIgnored = [string[]]@()
   $running = @{}
   $State.Engine = @{ Pool = $null; InstallPs = $null; InstallRs = $null; InstallHandle = $null; Running = $running }
   $libDir = [string]$State.Options.LibDir

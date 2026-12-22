@@ -344,6 +344,7 @@ Describe 'Invoke-ProgramWorker' {
       $i.Progress | Should Be 100
       $i.Method | Should Be 'winget'
       $i.HandedOver | Should Be $true
+      $i.Message | Should Be 'geladen, wartet auf Installation'
       $s.InstallQueue.Count | Should Be 1
       $j = $null; [void]$s.InstallQueue.TryDequeue([ref]$j)
       $j.Key | Should Be 'foo.bar'
@@ -373,14 +374,14 @@ Describe 'Invoke-ProgramWorker' {
       Assert-MockCalled Invoke-MethodDownload -Scope It -Times 1 -Exactly -ParameterFilter { $Method -eq 'choco' }
     }
   }
-  Context 'alle Methoden scheitern -> Fehlgeschlagen mit Grund und Retry des letzten Ergebnisses' {
-    It 'alle Methoden scheitern -> Fehlgeschlagen mit Grund und Retry des letzten Ergebnisses' {
+  Context 'alle Methoden scheitern -> Fehlgeschlagen mit den Gründen aller Methoden' {
+    It 'alle Methoden scheitern -> Fehlgeschlagen mit den Gründen aller Methoden' {
       Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0} kaputt' -f $Method); Retry = ($Method -eq 'choco') } }
       $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
       Invoke-ProgramWorker -State $s -Key 'foo.bar'
       $i = $s.Items['foo.bar']
       $i.Status | Should Be 'Fehlgeschlagen'
-      $i.Reason | Should Be 'choco kaputt'
+      $i.Reason | Should Be 'winget kaputt; choco kaputt'
       $i.Retry | Should Be $true
       $s.InstallQueue.Count | Should Be 0
     }
@@ -409,6 +410,30 @@ Describe 'Invoke-ProgramWorker' {
       $s.Items['foo.bar'].Message | Should Match 'Grund: Netz weg'
     }
   }
+  Context 'neuer Versuch: alte Gründe zählen nicht mehr' {
+    It 'neuer Versuch: alte Gründe zählen nicht mehr' {
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0}: erster Versuch' -f $Method); Retry = $true } }
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0}: zweiter Versuch' -f $Method); Retry = $true } }
+      $s.Items['foo.bar'].ChainIndex = 0
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.Items['foo.bar'].Reason | Should Be 'winget: zweiter Versuch; choco: zweiter Versuch'
+    }
+  }
+  Context 'Download scheitert, Installation der nächsten Methode auch -> beide Gründe' {
+    It 'Download scheitert, Installation der nächsten Methode auch -> beide Gründe' {
+      Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'winget' } { @{ Ok = $false; Job = $null; Reason = 'winget: Kein passendes Paket gefunden'; Retry = $false } }
+      Mock Invoke-MethodDownload -ParameterFilter { $Method -eq 'choco' } $okJob
+      Mock Invoke-InstallJob { New-Result -Result 'Failed' -Message 'Exit-Code 5' -ExitCode 5 }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco
+      Invoke-ProgramWorker -State $s -Key 'foo.bar'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['foo.bar'].Status | Should Be 'Manuell nötig'
+      $s.Items['foo.bar'].Reason | Should Be 'winget: Kein passendes Paket gefunden; choco: Exit-Code 5'
+    }
+  }
   Context 'Retry-Flag wird über die Kette gesammelt: winget wiederholbar, choco deterministisch -> bleibt wiederholbar' {
     It 'Retry-Flag wird über die Kette gesammelt: winget wiederholbar, choco deterministisch -> bleibt wiederholbar' {
       Mock Invoke-MethodDownload { @{ Ok = $false; Job = $null; Reason = ('{0}: nix' -f $Method); Retry = ($Method -eq 'winget') } }
@@ -417,7 +442,7 @@ Describe 'Invoke-ProgramWorker' {
       $i = $s.Items['foo.bar']
       $i.Status | Should Be 'Fehlgeschlagen'
       $i.Retry | Should Be $true
-      $i.Reason | Should Be 'choco: nix'
+      $i.Reason | Should Be 'winget: nix; choco: nix'
       $i.Attempt | Should Be 1
     }
     It 'beginnt jeden neuen Durchlauf der Kette ohne altes Retry-Flag' {
@@ -752,7 +777,7 @@ Describe 'Invoke-InstallWorker' {
       Invoke-InstallWorker -State $s
       $i.Status | Should Be 'Manuell nötig'
       $i.ManualUrl | Should Be 'https://winstall.app/apps/Foo.Bar'
-      $i.Message | Should Be 'Manuell nötig: https://winstall.app/apps/Foo.Bar – Grund: choco: Eine andere Installation läuft gerade'
+      $i.Message | Should Be 'Manuell nötig: https://winstall.app/apps/Foo.Bar – Grund: winget: Eine andere Installation läuft gerade; choco: Eine andere Installation läuft gerade'
       $i.Retry | Should Be $true
       Assert-MockCalled Resolve-DirectSource -Scope It -Times 0 -Exactly
     }
@@ -822,6 +847,47 @@ Describe 'Invoke-InstallWorker' {
       Assert-MockCalled Test-InstallerBusy -Scope It -Times 2
       Assert-MockCalled Invoke-InstallJob -Scope It -Times 1 -Exactly
       $s.Items['warte.mal'].Status | Should Be 'Erfolgreich'
+    }
+  }
+  Context 'ein Prozess, der die Höchstwartezeit überdauert, bremst nur einmal' {
+    It 'ein Prozess, der die Höchstwartezeit überdauert, bremst nur einmal' {
+      Mock Test-InstallerBusy { if (@($Ignore) -contains 'DauerSetup') { $null } else { 'DauerSetup' } }
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      Mock Test-WingetPackageListed { $false }
+      $s = New-TestState -Lines @('Eins.A', 'Zwei.B', 'Drei.C') -Options @{ BusyWaitMaxSec = 1; BusyWaitStepSec = 1 }
+      foreach ($k in 'eins.a', 'zwei.b', 'drei.c') { Set-Queued -State $s -Key $k }
+      $s.BatchDone = $true
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      Invoke-InstallWorker -State $s
+      $sw.Elapsed.TotalSeconds | Should BeLessThan 2   # nur beim ersten Programm 1 s gewartet, nicht dreimal
+      foreach ($k in 'eins.a', 'zwei.b', 'drei.c') { $s.Items[$k].Status | Should Be 'Erfolgreich' }
+    }
+  }
+  Context 'während des Wartens anderweitig installiert -> Bereits installiert, Installer startet nicht' {
+    It 'während des Wartens anderweitig installiert -> Bereits installiert, Installer startet nicht' {
+      $script:BusyCalls = 0
+      Mock Test-InstallerBusy { $script:BusyCalls++; if ($script:BusyCalls -le 1) { 'FremdSetup' } else { $null } }
+      Mock Test-WingetPackageListed { $true }
+      Mock Invoke-InstallJob { throw 'darf nicht laufen' }
+      $s = New-TestState -Lines @('Foo.Bar # Foo') -Options @{ BusyWaitMaxSec = 5; BusyWaitStepSec = 1 }
+      Set-Queued -State $s -Key 'foo.bar'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['foo.bar'].Status | Should Be 'Bereits installiert'
+      Assert-MockCalled Invoke-InstallJob -Scope It -Times 0 -Exactly
+    }
+  }
+  Context 'ohne Wartezeit keine zusätzliche Prüfung' {
+    It 'ohne Wartezeit keine zusätzliche Prüfung' {
+      Mock Test-InstallerBusy { $null }
+      Mock Test-WingetPackageListed { $true }
+      Mock Invoke-InstallJob { New-Result -Result 'Success' -Message 'Erfolgreich' }
+      $s = New-TestState -Lines @('Foo.Bar # Foo')
+      Set-Queued -State $s -Key 'foo.bar'
+      $s.BatchDone = $true
+      Invoke-InstallWorker -State $s
+      $s.Items['foo.bar'].Status | Should Be 'Erfolgreich'
+      Assert-MockCalled Test-WingetPackageListed -Scope It -Times 0 -Exactly
     }
   }
   Context 'richtet Chocolatey bei Bedarf genau einmal ein' {
@@ -916,6 +982,20 @@ Describe 'Set-InstallOutcome: scheiterndes winget-local versucht einmal winget i
     $t.State.InstallQueue.Count | Should Be 1
     $t.Item.RetryAny | Should Be $true
     $t.Item.Status | Should Be 'Lädt herunter'
+  }
+  It 'Zeitüberschreitung, Abbruch durch den Benutzer oder volle Platte: kein sofortiges winget install' {
+    # Timeout: der Installer hängt; derselbe Installer würde die Warteschlange noch einmal bis zu 20 min blockieren
+    $t = New-LocalFailState
+    Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result (New-Result -Result 'Failed' -Retry $true -Message 'Timeout' -ExitCode -1)
+    $t.State.InstallQueue.Count | Should Be 0
+    $t.Item.Status | Should Be 'Fehlgeschlagen'
+    $t.Item.Retry | Should Be $true
+    foreach ($r in @((New-Result -Result 'Cancelled' -Message 'Installation abgebrochen' -ExitCode 1602), (New-Result -Result 'DiskFull' -Message 'Zu wenig Speicherplatz' -ExitCode 112))) {
+      $t = New-LocalFailState
+      Set-InstallOutcome -State $t.State -Item $t.Item -Job $t.Job -Result $r
+      $t.State.InstallQueue.Count | Should Be 0
+      $t.Item.Status | Should Be 'Manuell nötig'
+    }
   }
   It 'zweiter Fehlschlag eines winget-local-Jobs im selben Lauf: kein zweiter winget-install-Job' {
     $t = New-LocalFailState

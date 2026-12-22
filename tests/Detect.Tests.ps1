@@ -165,6 +165,45 @@ Describe 'Test-InstallerBusy' {
     }
 }
 
+Describe 'Get-InstallerProcessName: eigene Prozesse' {
+    It 'winget und Setup unterhalb des eigenen Prozesses zaehlen nicht (auch Enkel), fremde schon' {
+        Mock Get-CimInstance { @(
+            [pscustomobject]@{ ProcessId = 900010; ParentProcessId = $PID; Name = 'winget.exe' }
+            [pscustomobject]@{ ProcessId = 900011; ParentProcessId = 900010; Name = 'VendorSetup.exe' }
+            [pscustomobject]@{ ProcessId = 900012; ParentProcessId = 4; Name = 'choco.exe' }
+        ) }
+        @(Get-InstallerProcessName) -join ',' | Should Be 'choco'
+    }
+    It 'nur ein Schnappschuss: ein gerade erst gestartetes eigenes winget gilt nie als fremd' {
+        # Real passiert (GitHub-Lauf 51110108210): Elternliste gelesen, dann startete ein Pool-Worker winget -> 10 s Wartezeit
+        Mock Get-CimInstance { @([pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; Name = 'System' }) }
+        Mock Get-Process { @([pscustomobject]@{ Id = 900020; ProcessName = 'winget' }) }
+        @(Get-InstallerProcessName).Count | Should Be 0
+    }
+    It 'Prozessliste nicht lesbar -> nichts melden statt eigene Prozesse fuer fremde zu halten' {
+        Mock Get-CimInstance { throw 'WMI kaputt' }
+        Mock Get-Process { @([pscustomobject]@{ Id = 900020; ProcessName = 'winget' }) }
+        @(Get-InstallerProcessName).Count | Should Be 0
+    }
+}
+
+Describe 'Test-InstallerBusy -Ignore' {
+    It 'ueberspringt genannte Prozesse, meldet aber andere' {
+        Mock Get-InstallerProcessName { @('ResidentSetup', 'AndererInstaller') }
+        Test-InstallerBusy | Should Be 'ResidentSetup'
+        Test-InstallerBusy -Ignore @('residentsetup') | Should Be 'AndererInstaller'
+        Test-InstallerBusy -Ignore @('ResidentSetup', 'AndererInstaller') | Should BeNullOrEmpty
+    }
+    It 'gilt auch fuer den Windows-Installer-Mutex' {
+        Mock Get-InstallerProcessName { @() }
+        $m = New-Object Threading.Mutex($false, 'Global\_MSIExecute')
+        try {
+            Test-InstallerBusy | Should Be 'Windows Installer belegt'
+            Test-InstallerBusy -Ignore @('Windows Installer belegt') | Should BeNullOrEmpty
+        } finally { $m.Dispose() }
+    }
+}
+
 Describe 'Get-InstalledInventory Timeout' {
     It 'bricht ein haengendes winget nach ToolTimeoutSec ab und liefert leere Menge' {
         $fake = Join-Path $TestDrive 'winget.cmd'

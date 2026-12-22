@@ -172,6 +172,8 @@ function Test-ProgramInstalled {
 
 function Get-InstallerProcessName {
     # Namen laufender Installer-Prozesse (winget, choco, *setup*, *install*) ohne eigenen Prozess und dessen Kinder.
+    # Namen und Elternprozesse stammen aus EINEM Schnappschuss: Mit einer zweiten, späteren Prozessliste gälte ein
+    # dazwischen gestartetes eigenes winget als fremde Installation. Nicht lesbar -> leere Liste (der MSI-Mutex bleibt).
     # -Process: optional vorgegebene Prozessliste (Objekte mit Id/ProcessName), v. a. für Tests.
     [CmdletBinding()]
     param($Process = $null)
@@ -181,8 +183,9 @@ function Get-InstallerProcessName {
 
     $exclude = New-Object 'Collections.Generic.HashSet[int]'
     [void]$exclude.Add([int]$PID)
+    $all = @()
     try {
-        $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+        $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name -ErrorAction Stop)
         $children = @{}
         foreach ($p in $all) {
             $pp = [int]$p.ParentProcessId
@@ -202,7 +205,9 @@ function Get-InstallerProcessName {
     } catch { }
 
     $names = New-Object 'Collections.Generic.List[string]'
-    if ($null -eq $Process) { $Process = @(Get-Process -ErrorAction SilentlyContinue) }
+    if ($null -eq $Process) {
+        $Process = @($all | ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; ProcessName = ([string]$_.Name -replace '\.exe$', '') } })
+    }
     foreach ($proc in @($Process)) {
         if ($exclude.Contains([int]$proc.Id)) { continue }
         $n = [string]$proc.ProcessName
@@ -215,23 +220,25 @@ function Get-InstallerProcessName {
 }
 
 function Test-InstallerBusy {
+    # Name dessen, was gerade installiert ('Windows Installer belegt' oder ein Prozessname), sonst $null.
+    # -Ignore: Namen, die nicht mehr zählen (z. B. ein Dauerprozess, auf den schon vergeblich gewartet wurde).
     [CmdletBinding()]
-    param()
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Ignore = @())
 
-    $mutex = $null
-    try {
-        if ([Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [Security.AccessControl.MutexRights]::Synchronize, [ref]$mutex)) {
-            return 'Windows Installer belegt'
+    $msi = 'Windows Installer belegt'
+    if ($Ignore -notcontains $msi) {
+        $mutex = $null
+        try {
+            if ([Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [Security.AccessControl.MutexRights]::Synchronize, [ref]$mutex)) { return $msi }
+        } catch [UnauthorizedAccessException] {
+            # Mutex existiert, ist aber nicht zugreifbar -> belegt
+            return $msi
+        } catch {
+        } finally {
+            if ($mutex) { $mutex.Dispose() }
         }
-    } catch [UnauthorizedAccessException] {
-        # Mutex existiert, ist aber nicht zugreifbar -> belegt
-        return 'Windows Installer belegt'
-    } catch {
-    } finally {
-        if ($mutex) { $mutex.Dispose() }
     }
 
-    $names = @(Get-InstallerProcessName)
-    if ($names.Count -gt 0) { return [string]$names[0] }
+    foreach ($n in @(Get-InstallerProcessName)) { if ($n -and $Ignore -notcontains $n) { return [string]$n } }
     return $null
 }
