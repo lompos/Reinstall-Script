@@ -85,17 +85,41 @@ foreach ($e in @(
     @(1638,       'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # ERROR_PRODUCT_VERSION (VC++/.NET-Redistributables)
     @(0x80070666, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # HRESULT dazu (-2147023258)
     @(0x8A150014, 'NotFound',         $false, $false, 'Kein passendes Paket gefunden'),
+    @(0x8A150010, 'NotFound',         $false, $false, 'Kein passender Installer für dieses System'),
+    @(0x8A150016, 'NotFound',         $false, $false, 'Paket nicht eindeutig'),
+    @(0x8A150017, 'NotFound',         $false, $false, 'Keine Paketbeschreibung gefunden'),
     @(1618,       'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150102, 'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150101, 'Busy',             $true,  $false, 'Programm läuft gerade und muss geschlossen werden'),
     @(0x8A150103, 'Busy',             $true,  $false, 'Eine Datei wird gerade benutzt'),
     @(0x8A150111, 'Busy',             $true,  $false, 'Programm wird von einer anderen Anwendung benutzt'),
+    @(0x8A15006D, 'Busy',             $true,  $false, 'Ein benötigter Dienst ist gerade nicht verfügbar'),
     @(0x8A150107, 'NoNetwork',        $true,  $false, 'Keine Netzwerkverbindung'),
     @(0x8A150008, 'NoNetwork',        $true,  $false, 'Download fehlgeschlagen'),
+    @(0x8A15002E, 'NoNetwork',        $true,  $false, 'Download unvollständig'),
+    @(0x8A150086, 'NoNetwork',        $true,  $false, 'Download leer'),
+    @(0x8A15000F, 'NoNetwork',        $true,  $false, 'Paketquelle hat keine Daten'),
+    @(0x8A150012, 'NoNetwork',        $true,  $false, 'Paketquelle ist nicht eingerichtet'),
+    @(0x8A150045, 'NoNetwork',        $true,  $false, 'Paketquelle nicht erreichbar'),
+    @(0x8A15004B, 'NoNetwork',        $true,  $false, 'Paketquelle nicht erreichbar'),
+    @(0x8A15005E, 'NoNetwork',        $true,  $false, 'Zertifikat der Paketquelle passt nicht (Virenscanner/Proxy?)'),
+    @(0x80072EE2, 'NoNetwork',        $true,  $false, 'Server antwortet nicht (Zeitüberschreitung)'),   # WinINet: Timeout
+    @(0x80072EE7, 'NoNetwork',        $true,  $false, 'Server nicht gefunden (DNS)'),                   # WinINet: Name nicht aufgeloest
+    @(0x80072EFD, 'NoNetwork',        $true,  $false, 'Keine Verbindung zum Server'),                   # WinINet: kein Verbindungsaufbau
+    @(0x80072F8F, 'NoNetwork',        $true,  $false, 'Sichere Verbindung gescheitert (Uhrzeit prüfen)'),
     @(0x8A150105, 'DiskFull',         $false, $false, 'Zu wenig Speicherplatz'),
     @(0x8A150011, 'Failed',           $true,  $false, 'Hash-Fehler beim Download'),
     @(1602,       'Cancelled',        $false, $false, 'Installation abgebrochen'),
     @(0x8A15010C, 'Cancelled',        $false, $false, 'Installation abgebrochen'),
+    @(0x8A150104, 'Failed',           $true,  $false, 'Eine Abhängigkeit fehlt'),
+    @(0x8A150110, 'Failed',           $true,  $false, 'Abhängigkeiten ließen sich nicht installieren'),
+    @(0x8A15002D, 'Failed',           $false, $false, 'Installer hat die Sicherheitsprüfung nicht bestanden'),
+    @(0x8A15003A, 'Failed',           $false, $false, 'Durch eine Richtlinie gesperrt'),
+    @(0x8A15010F, 'Failed',           $false, $false, 'Durch eine Richtlinie gesperrt'),
+    @(0x8A150046, 'Failed',           $false, $false, 'Quellvereinbarung nicht akzeptiert'),
+    @(0x8A150056, 'Failed',           $false, $false, 'Installer läuft nicht mit Administratorrechten'),
+    @(0x8A15006C, 'Failed',           $false, $false, 'Paket erlaubt kein "winget download"'),
+    @(0x8A150113, 'Failed',           $false, $false, 'Programm unterstützt dieses Windows nicht'),
     @(0x8A15010A, 'Failed',           $false, $true,  'Neustart vor Installation nötig')
   )) { $Script:ExitCodeTable[[int]$e[0]] = $e }
 

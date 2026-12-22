@@ -110,6 +110,30 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
       $r = Get-ExitCodeInfo $c; $r.Result | Should Be 'NoNetwork'; $r.Retry | Should Be $true
     }
   }
+  It 'Quelle oder Server nicht erreichbar: NoNetwork mit Retry und verstaendlicher Meldung (kein nackter Code)' {
+    # 0x8A15000F Daten fehlen, 0x8A150012 Quelle fehlt, 0x8A150045/0x8A15004B nicht zu oeffnen, 0x8A15005E Zertifikat, WinINet 0x80072E..
+    foreach ($c in @(0x8A15000F, 0x8A150012, 0x8A150045, 0x8A15004B, 0x8A15005E, 0x8A15002E, 0x8A150086, 0x80072EFD, 0x80072EE7, 0x80072EE2, 0x80072F8F)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'NoNetwork'; $r.Retry | Should Be $true; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'kein passender Installer bzw. kein Manifest: NotFound ohne Retry (naechste Methode)' {
+    foreach ($c in @(0x8A150010, 0x8A150016, 0x8A150017)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'NotFound'; $r.Retry | Should Be $false; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'durch Wiederholen nicht loesbar: Failed ohne Retry' {
+    # Sicherheitspruefung, Richtlinie, Vereinbarung, nicht als Admin, Download verboten, System nicht unterstuetzt
+    foreach ($c in @(0x8A15002D, 0x8A15003A, 0x8A15010F, 0x8A150046, 0x8A150056, 0x8A15006C, 0x8A150113)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'Failed'; $r.Retry | Should Be $false; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'Abhaengigkeit fehlt bzw. Dienst beschaeftigt: Retry' {
+    foreach ($c in @(0x8A150104, 0x8A150110)) { $r = Get-ExitCodeInfo $c; $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Match 'Abhängigkeit' }
+    $r = Get-ExitCodeInfo 0x8A15006D; $r.Result | Should Be 'Busy'; $r.Retry | Should Be $true
+  }
   It 'DiskFull: 0x8A150105' { (Get-ExitCodeInfo 0x8A150105).Result | Should Be 'DiskFull' }
   It 'Hash-Fehler: Failed mit Retry' {
     $r = Get-ExitCodeInfo 0x8A150011; $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Match 'Hash'
