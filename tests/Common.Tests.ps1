@@ -103,6 +103,20 @@ Describe 'Invoke-ProcessWithTimeout' {
   }
 }
 
+Describe 'Get-InteractiveUserName' {
+  It 'nimmt den am PC angemeldeten Benutzer' {
+    Mock Get-CimInstance { [pscustomobject]@{ UserName = 'PC\anna' } }
+    Get-InteractiveUserName | Should Be 'PC\anna'
+  }
+  It 'kennt Windows ihn nicht (z. B. per Fernzugriff), der eigene Benutzer' {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    Mock Get-CimInstance { [pscustomobject]@{ UserName = $null } }
+    Get-InteractiveUserName | Should Be $me
+    Mock Get-CimInstance { throw 'WMI kaputt' }
+    Get-InteractiveUserName | Should Be $me
+  }
+}
+
 Describe 'New-LimitedUserWrapperScript (Invoke-AsLimitedUser, nur Skriptbau)' {
   It 'erzeugt syntaktisch gueltigen Code, auch bei Apostrophen in Pfaden' {
     $s = New-LimitedUserWrapperScript -FilePath "C:\Temp\O'Brien\setup.exe" -Arguments "/S /D='C:\a b'" -ExitCodeFile "C:\Temp\x'y\exit.txt"

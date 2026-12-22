@@ -294,7 +294,7 @@ function Exit-EngineDownloadSlot {
 # ---------------------------------------------------------------- Download-Worker (im Pool)
 
 function Test-WingetPackageListed {
-  <# Nur lesende Einzelpruefung vor der Methoden-Kette: 'winget list --id <ID> --exact' (Timeout 60 s). Die Engine laedt
+  <# Nur lesende Einzelpruefung vor der Methoden-Kette: 'winget list --id <ID> --exact --source ...' (Timeout 60 s). Die Engine laedt
      mit 'winget download' und startet den Installer selbst - winget's eigene "schon installiert"-Pruefung faellt also
      weg; fehlt das Programm im Inventar (z. B. VALORANT), wuerde sonst der Installer erneut laufen.
      $true nur bei Exit 0 UND der ID in der Ausgabe; Timeout, Fehler, nicht gefunden -> $false. Wirft nie. #>
@@ -303,11 +303,22 @@ function Test-WingetPackageListed {
     if ([string]::IsNullOrWhiteSpace($WingetPath) -or [string]::IsNullOrWhiteSpace($PackageId)) { return $false }
     $id = $PackageId.Trim()
     if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9._+\-]*$') { return $false }   # kein Leerraum/Anfuehrungszeichen in der Befehlszeile
-    $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments ('list --id {0} --exact --accept-source-agreements --disable-interactivity' -f $id) -TimeoutSec $TimeoutSec
+    $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments ('list --id {0} --exact {1} --accept-source-agreements --disable-interactivity' -f $id, (Get-WingetSourceArgument -PackageId $id)) -TimeoutSec $TimeoutSec
     if ($null -eq $r -or [bool]$r.TimedOut) { return $false }
     if ($null -eq $r.ExitCode -or [int]$r.ExitCode -ne 0) { return $false }
     return ([string]$r.Output -match ('(?i)(?<![\w.+\-])' + [regex]::Escape($id) + '(?![\w.+\-])'))
   } catch { return $false }
+}
+
+function Test-EngineWingetKnows {
+  # Fuer den DryRun, nur lesend: Gibt es das Paket (ID oder Name)? $false nur, wenn winget das ausdruecklich verneint.
+  param($State, $Program)
+  try {
+    $winget = [string]$State.Tools.Winget
+    $id = ([string]$Program.WingetId).Trim()
+    if (-not $id) { return [bool](Resolve-WingetIdByName -Name ([string]$Program.Name) -WingetPath $winget) }
+    return ((Get-ExitCodeInfo -ExitCode (Get-WingetPackageInfo -WingetPath $winget -PackageId $id).ExitCode).Result -ne 'NotFound')
+  } catch { return $true }
 }
 
 function Invoke-ProgramWorker {
@@ -361,6 +372,10 @@ function Invoke-ProgramWorker {
     if ([bool]$State.Options.DryRun) {
       $item.Method = $chain[$idx]
       $item.Message = 'würde via {0} installieren' -f $chain[$idx]
+      if ($chain[$idx] -eq 'winget' -and -not (Test-EngineWingetKnows -State $State -Program $prog)) {
+        $item.Reason = "winget kennt '{0}' nicht – Schreibweise in der Liste prüfen" -f $(if ($wingetId) { $wingetId } else { $prog.Name })
+        $item.Message = $item.Reason
+      }
       $item.Status = 'Geplant (DryRun)'
       Write-Log -Message ('{0}: DryRun - {1} (Kette: {2})' -f $Key, $item.Message, ($chain -join ' > '))
       return

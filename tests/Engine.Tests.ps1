@@ -574,7 +574,7 @@ Describe 'Test-WingetPackageListed' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = 'Git  Git.Git  2.50' } }
     Test-WingetPackageListed -WingetPath 'C:\w\winget.exe' -PackageId 'Git.Git' | Should Be $true
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly -ParameterFilter {
-      $FilePath -eq 'C:\w\winget.exe' -and $Arguments -eq 'list --id Git.Git --exact --accept-source-agreements --disable-interactivity' -and $TimeoutSec -eq 60
+      $FilePath -eq 'C:\w\winget.exe' -and $Arguments -eq 'list --id Git.Git --exact --source winget --accept-source-agreements --disable-interactivity' -and $TimeoutSec -eq 60
     }
   }
   }
@@ -676,12 +676,34 @@ Describe 'Invoke-ProgramWorker: winget list vor der Methoden-Kette' {
     Invoke-ProgramWorker -State $s -Key 'foo.bar'
     $s.Items['foo.bar'].Status | Should Be 'Bereits installiert'
   }
-  It 'DryRun: nicht gelistet -> Geplant (DryRun)' {
+  It 'DryRun: nicht gelistet, aber winget kennt die ID -> Geplant (DryRun)' {
     Mock Invoke-ProcessWithTimeout $notListed
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = 'Found Foo [Foo.Bar]' } } -ParameterFilter { $Arguments -like 'show --id Foo.Bar --exact*' }
     $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
     Invoke-ProgramWorker -State $s -Key 'foo.bar'
-    $s.Items['foo.bar'].Status | Should Be 'Geplant (DryRun)'
-    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly
+    $i = $s.Items['foo.bar']
+    $i.Status | Should Be 'Geplant (DryRun)'; $i.Message | Should Be 'würde via winget installieren'; $i.Reason | Should Be ''
+  }
+  It 'DryRun: ungültige winget-ID fällt schon hier auf' {
+    Mock Invoke-ProcessWithTimeout $notListed
+    $s = New-TestState -Lines @('Foo.Brr # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
+    Invoke-ProgramWorker -State $s -Key 'foo.brr'
+    $i = $s.Items['foo.brr']
+    $i.Status | Should Be 'Geplant (DryRun)'
+    $i.Reason | Should Be "winget kennt 'Foo.Brr' nicht – Schreibweise in der Liste prüfen"
+    $i.Message | Should Be $i.Reason
+  }
+  It 'DryRun: Name ohne Treffer bei winget wird ebenso gemeldet' {
+    Mock Invoke-ProcessWithTimeout $notListed
+    $s = New-TestState -Lines @('Nur Ein Name') -Tools $wgChoco -Options @{ DryRun = $true }
+    Invoke-ProgramWorker -State $s -Key 'nur ein name'
+    $s.Items['nur ein name'].Reason | Should Match "^winget kennt 'Nur Ein Name' nicht"
+  }
+  It 'DryRun: antwortet winget nicht, ist das kein Fehler der Liste' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0x8A15000F; TimedOut = $false; Output = '' } }
+    $s = New-TestState -Lines @('Foo.Bar # Foo') -Tools $wgChoco -Options @{ DryRun = $true }
+    Invoke-ProgramWorker -State $s -Key 'foo.bar'
+    $s.Items['foo.bar'].Reason | Should Be ''
   }
   It 'Kette ohne winget -> keine Pruefung' {
     Mock Invoke-ProcessWithTimeout { throw 'darf nicht laufen' }

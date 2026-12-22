@@ -272,6 +272,11 @@ function Get-SummaryLines {
       $pl = @($planned | ForEach-Object { if ($_.Method) { '{0} ({1})' -f $_.Name, $_.Method } else { [string]$_.Name } })
       if ($planned.Count -gt 0) { & $add ('Geplant (DryRun) ({0}): {1}' -f $planned.Count, ($pl -join ', ')) ([ConsoleColor]::DarkCyan) }
       else { & $add 'Geplant (DryRun) (0)' $null }
+      $check = @($planned | Where-Object { [string]$_.Reason })
+      if ($check.Count -gt 0) {
+        & $add ('Bitte prüfen ({0}):' -f $check.Count) ([ConsoleColor]::Yellow)
+        foreach ($it in $check) { & $add ('  - {0}: {1}' -f $it.Name, $it.Reason) ([ConsoleColor]::Yellow) }
+      }
     }
     if ($manual.Count -gt 0) {
       & $add ('Manuell nötig ({0}):' -f $manual.Count) ([ConsoleColor]::DarkYellow)

@@ -157,6 +157,14 @@ function New-LimitedUserWrapperScript {
   return ($lines -join "`r`n") + "`r`n"
 }
 
+function Get-InteractiveUserName {
+  # Der am PC angemeldete Benutzer. Bei Fernzugriff (RDP) nennt Windows ihn hier nicht - dann der eigene.
+  $user = $null
+  try { $user = [string](Get-CimInstance Win32_ComputerSystem).UserName } catch { }
+  if ([string]::IsNullOrEmpty($user)) { $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
+  return $user
+}
+
 function Invoke-AsLimitedUser {
   <# Fuehrt ein Programm als der angemeldete (nicht erhoehte) Benutzer aus: einmalige geplante Aufgabe mit
      LogonType Interactive und RunLevel Limited. Der Exit-Code kommt ueber eine Datei im Temp-Ordner zurueck.
@@ -166,12 +174,7 @@ function Invoke-AsLimitedUser {
     [string]$Arguments = '',
     [int]$TimeoutSec = 600
   )
-  $user = $null
-  try { $user = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
-  if ([string]::IsNullOrEmpty($user)) {
-    return @{ ExitCode = -1; TimedOut = $false; Error = 'Kein angemeldeter Benutzer gefunden' }
-  }
-
+  $user = Get-InteractiveUserName
   $id = [guid]::NewGuid().ToString('N')
   $dir = Join-Path (Join-Path $env:TEMP 'ReinstallScript') ('limited-' + $id)
   $wrapper = Join-Path $dir 'run.ps1'

@@ -510,6 +510,11 @@ Describe 'Get-SummaryLines' {
     $t = (@(Get-SummaryLines -Items @($d.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $true -LogPath 'x' -ProgramsStarted $true) | ForEach-Object { $_.Text }) -join "`n"
     $t | Should Match 'DryRun'
     $t | Should Match 'Geplant \(DryRun\) \(2\): Foo\.DoesNotExist \(winget\), Nur Ein Name'
+    $t | Should Not Match 'Bitte prüfen'
+    $d.Items['foo.doesnotexist'].Reason = "winget kennt 'Foo.DoesNotExist' nicht"
+    $l = @(Get-SummaryLines -Items @($d.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $true -LogPath 'x' -ProgramsStarted $true)
+    $t = ($l | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match "Bitte prüfen \(1\):\n  - Foo\.DoesNotExist: winget kennt 'Foo\.DoesNotExist' nicht"
   }
   It 'zeigt nach Abbruch in Phase 0 nur die Voraussetzungen und den Grund' {
     $t = (@(Get-SummaryLines -Items $items -PrereqRows $prereq -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $false -AbortReason 'Internet: Keine Internetverbindung') | ForEach-Object { $_.Text }) -join "`n"
