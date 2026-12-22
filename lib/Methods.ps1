@@ -954,9 +954,16 @@ function Invoke-InstallJob {
     if (-not $file) { return New-ExitInfo -Result 'Failed' -Retry $false -Reboot $false -Message 'Kein Installer angegeben' -ExitCode -1 }
 
     $asUser = [bool]$Job.AsLimitedUser
-    Write-Log -Message ("Installiere {0} ({1}{2}): {3} {4}" -f $Job.Key, $kind, $(if ($asUser) { ', als Benutzer' } else { '' }), $file, $argLine)
-    if ($asUser) { $r = Invoke-AsLimitedUser -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
-    else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+    for ($try = 1; $try -le 2; $try++) {
+      Write-Log -Message ("Installiere {0} ({1}{2}): {3} {4}" -f $Job.Key, $kind, $(if ($asUser) { ', als Benutzer' } else { '' }), $file, $argLine)
+      if ($asUser) { $r = Invoke-AsLimitedUser -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+      else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+      # "winget install" mit unpassendem Bereich bzw. unpassenden Rechten: einmal andersherum, bevor die Methode als gescheitert gilt
+      if ($kind -ne 'winget-install' -or $null -eq $r) { break }
+      if ($asUser -and $r.ExitCode -eq 0x8A150010 -and $argLine.EndsWith(' --scope user')) { $argLine = $argLine -replace ' --scope user$', '' }
+      elseif (-not $asUser -and $r.ExitCode -eq 0x8A150056) { $asUser = $true }
+      else { break }
+    }
 
     if ($null -eq $r -or ($null -eq $r.ExitCode -and -not $r.TimedOut)) {
       return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message 'Kein Ergebnis vom Installer' -ExitCode -1

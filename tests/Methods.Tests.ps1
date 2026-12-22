@@ -826,6 +826,26 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     $r.Result | Should Be 'Success'
     Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Spotify.Spotify --exact --source winget --silent * --scope user' }
   }
+  It 'winget-install als Benutzer: kein Installer für --scope user -> genau einmal ohne diese Angabe' {
+    $seen = New-Object System.Collections.ArrayList
+    Mock Invoke-AsLimitedUser { [void]$seen.Add($Arguments); @{ ExitCode = $(if ($Arguments -match '--scope') { 0x8A150010 } else { 0 }); TimedOut = $false } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $true }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    $seen.Count | Should Be 2
+    $seen[1] | Should Be 'install --id Foo.Bar --exact --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
+    Mock Invoke-AsLimitedUser { [void]$seen.Add($Arguments); @{ ExitCode = 0x8A150010; TimedOut = $false } }
+    $seen.Clear()
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'NotFound'
+    $seen.Count | Should Be 2
+  }
+  It 'winget-install: Installer verweigert Administratorrechte -> genau einmal als normaler Benutzer' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0x8A150056; TimedOut = $false; Output = '' } }
+    Mock Invoke-AsLimitedUser { @{ ExitCode = 0; TimedOut = $false } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly
+    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -Exactly -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Foo.Bar *' }
+  }
   It 'choco-install: exaktes Kommando' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }
     $r = Invoke-InstallJob -Job @{ Key = 'valve.steam'; Method = 'choco'; Kind = 'choco-install'; PackageId = 'steam'; AsLimitedUser = $false } -Tools $tools -TimeoutSec 60
