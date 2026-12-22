@@ -81,6 +81,16 @@ function Wait-MainTick {
   return $false
 }
 
+function Set-ReaderThreadReserve {
+  <# Jedes laufende Programm belegt zwei Threads (Ausgabe und Fehlerausgabe lesen). Sofort bereit hält .NET nur so viele, wie der
+     PC Kerne hat, weitere kommen erst nach und nach. Auf PCs mit 2 oder 4 Kernen ginge während der Downloads sonst die
+     Ausgabe weiterer winget-Aufrufe verloren (leer trotz Exit-Code 0). Gilt für den ganzen Prozess. #>
+  $worker = 0; $io = 0
+  [Threading.ThreadPool]::GetMinThreads([ref]$worker, [ref]$io)
+  if ($worker -lt 64) { [void][Threading.ThreadPool]::SetMinThreads(64, $io) }
+}
+Set-ReaderThreadReserve
+
 function Invoke-ProcessWithTimeout {
   <# Startet einen Prozess, liest stdout+stderr zeilenweise (optional an -OnOutputLine) und beendet bei Timeout
      den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout. -OnTick wird etwa jede Sekunde aufgerufen;
@@ -118,7 +128,7 @@ function Invoke-ProcessWithTimeout {
   $deadline = $null
   if ($TimeoutSec -gt 0) { $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec) }
   $timedOut = $false
-  $lastProgress = $lastTick = [DateTime]::UtcNow
+  $lastProgress = $lastTick = $lastPass = [DateTime]::UtcNow
   $exitSeen = $null
   $drainCapSec = 5   # hoechstens so lange nach Prozessende noch auf Ausgabe warten
 
@@ -144,7 +154,8 @@ function Invoke-ProcessWithTimeout {
       # Prozess fertig: Rest der Ausgabe bis EOF abholen. Die Wartezeit beginnt erst ab dem beobachteten Ende
       # ($exitSeen), nicht ab der letzten Ausgabezeile. Haelt ein Enkelprozess die Pipe offen, geben wir nach
       # 1 s Ruhe (seit Ende bzw. letzter Zeile) auf, spaetestens aber nach $drainCapSec Sekunden seit Ende.
-      if ($null -eq $exitSeen) { $exitSeen = $now }
+      # Stand der ganze PC zwischendurch still (überlastet), zählt das nicht: auch die Leser standen still.
+      if ($null -eq $exitSeen -or ($now - $lastPass).TotalSeconds -gt 0.5) { $exitSeen = $now }
       $quietSince = if ($lastProgress -gt $exitSeen) { $lastProgress } else { $exitSeen }
       if ($bothDone -or (($now - $quietSince).TotalSeconds -gt 1) -or (($now - $exitSeen).TotalSeconds -gt $drainCapSec)) { break }
       if ($null -ne $deadline -and $now -gt $deadline) { break }   # Timeout gilt auch nach dem Prozessende
@@ -162,6 +173,7 @@ function Invoke-ProcessWithTimeout {
         break
       }
     }
+    $lastPass = $now
     if (-not $progress) { Start-Sleep -Milliseconds 25 }
   }
 

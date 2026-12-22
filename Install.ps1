@@ -33,7 +33,7 @@ param(
 
 $Script:InstallMutexName = 'Global\ReinstallScript_Install'
 $Script:InstallLibNames = @('Common.ps1', 'ProgramList.ps1', 'Ui.ps1', 'Detect.ps1', 'Methods.ps1', 'Prereq.ps1', 'Engine.ps1')
-$Script:InstallCtx = $null   # Anzeige-Kontext (PrereqRows, Plain, DryRun, Phase, StartTime, Laufzeiten-Zeile)
+$Script:InstallCtx = $null   # Anzeige-Kontext (PrereqRows, Plain, DryRun, Phase, StartTime, Clock, Laufzeiten-Zeile)
 $Script:InstallQuickEdit = $null   # Ergebnis von Disable-ConsoleQuickEdit (Restore im finally von Invoke-InstallMain)
 $Script:ConsoleApiLoaded = $false
 
@@ -655,8 +655,8 @@ function Invoke-Phase0 {
   $it = Invoke-PrereqStep -State $State -Name 'Internet' -Action { Test-InternetConnection }
   if (Test-StopAfterPrereq $it $State $res) { return $res }
   $it = Invoke-PrereqStep -State $State -Name 'Systemzeit' -Action { Sync-SystemTime -DryRun:$DryRun }
-  # Die Uhr kann eben gestellt worden sein: Startzeit neu nehmen (Laufzeit-Anzeige; Stop-Engine beendet nur Juengeres)
-  $Script:InstallCtx.StartTime = $State.StartTime = Get-Date
+  # Die Uhr kann eben gestellt worden sein: Startzeit nach der neuen Uhr (Laufzeit-Anzeige; Stop-Engine beendet nur Juengeres)
+  $Script:InstallCtx.StartTime = $State.StartTime = (Get-Date) - $Script:InstallCtx.Clock.Elapsed
   if (Test-StopAfterPrereq $it $State $res) { return $res }
   $it = Invoke-PrereqStep -State $State -Name 'Neustart' -Action { Test-PendingReboot }
   $res.RebootPending = (Test-RebootPendingItem -Item $it)
@@ -825,7 +825,8 @@ function Invoke-InstallRun {
   $Script:InstallCtx = @{
     State = $state
     PrereqRows = (New-Object System.Collections.ArrayList); Plain = $plain; DryRun = $DryRun; Phase = 'Voraussetzungen'
-    StartTime = (Get-Date); RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+    StartTime = (Get-Date); Clock = [Diagnostics.Stopwatch]::StartNew()
+    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
   }
 
   # QuickEdit aus (Markieren im Fenster friert sonst die Ausgabe ein); wiederhergestellt wird im finally von Invoke-InstallMain

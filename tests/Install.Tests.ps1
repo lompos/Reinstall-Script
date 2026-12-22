@@ -59,7 +59,8 @@ function Set-PhaseTestContext {
   param([DateTime]$StartTime = (Get-Date))
   $Script:InstallCtx = @{
     PrereqRows = (New-Object System.Collections.ArrayList); Plain = $true; DryRun = $true; Phase = 'Voraussetzungen'
-    StartTime = $StartTime; RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+    StartTime = $StartTime; Clock = [Diagnostics.Stopwatch]::StartNew()
+    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
   }
 }
 
@@ -76,6 +77,15 @@ Describe 'Invoke-Phase0: Startzeit nach dem Stellen der Uhr' {
     (Invoke-Phase0 -State $s -Programs @() -DryRun $true -IsAdmin $true).Abort | Should BeNullOrEmpty
     ($s.StartTime -le (Get-Date)) | Should Be $true
     ($Script:InstallCtx.StartTime -le (Get-Date)) | Should Be $true
+  }
+  It 'die Laufzeit-Anzeige springt dabei nicht zurück' {
+    Mock Sync-SystemTime { $script:SyncAt = Get-Date; New-PrereqItem -Name 'Systemzeit' -Status 'Erfolgreich' }
+    $s = New-TestItems -Lines @('Foo.Bar')
+    Set-PhaseTestContext
+    Start-Sleep -Milliseconds 50
+    [void](Invoke-Phase0 -State $s -Programs @() -DryRun $true -IsAdmin $true)
+    ($Script:InstallCtx.StartTime -lt $script:SyncAt) | Should Be $true
+    $s.StartTime | Should Be $Script:InstallCtx.StartTime
   }
 }
 

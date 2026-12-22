@@ -749,15 +749,16 @@ function Resolve-WingetIdByName {
 
 function Get-WingetPackageInfo {
   <# Welchen Installer wuerde winget nehmen? Nur lesend ("winget show"), unabhaengig von der Sprache der Ausgabe.
-     Rueckgabe: @{ ExitCode; Applicable (passender Installer vorhanden); Type (z. B. 'inno', 'nullsoft (zip)'); HasDependencies }.
-     Wirft nie. #>
+     Rueckgabe: @{ ExitCode (-1: keine Antwort); Applicable (passender Installer vorhanden); Type (z. B. 'inno', 'nullsoft (zip)');
+     HasDependencies }. Wirft nie. #>
   param([Parameter(Mandatory)][string]$WingetPath, [Parameter(Mandatory)][string]$PackageId, [ValidateSet('', 'machine', 'user')][string]$Scope = '')
   $info = @{ ExitCode = -1; Applicable = $false; Type = ''; HasDependencies = $false }
   $scopeArg = $(if ($Scope) { ' --scope ' + $Scope } else { '' })
   $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments ('show --id {0} --exact {1}{2} --accept-source-agreements --disable-interactivity' -f $PackageId, (Get-WingetSourceArgument -PackageId $PackageId), $scopeArg) -TimeoutSec 120
   if ($null -eq $r -or $r.TimedOut) { return $info }
-  $info.ExitCode = [int]$r.ExitCode
   $out = [string]$r.Output
+  if ([int]$r.ExitCode -eq 0 -and -not $out.Trim()) { return $info }   # Exit-Code 0 ohne Ausgabe ist keine Antwort
+  $info.ExitCode = [int]$r.ExitCode
   # Der Abschnitt zum Installer steht am Ende: Typ-Zeile, SHA256-Zeile, danach ggf. Abhaengigkeiten als Liste
   $sha = [regex]::Match($out, '^\s+[^:\r\n]+:\s*[0-9a-fA-F]{64}\s*$', 'Multiline, RightToLeft')
   if ($info.ExitCode -ne 0 -or -not $sha.Success) { return $info }
@@ -826,6 +827,11 @@ function Invoke-WingetMethodDownload {
     $pkg = Get-WingetPackageInfo -WingetPath $winget -PackageId $id -Scope 'machine'
     if ($pkg.Applicable) { if ($pkg.Type -notmatch '^(msix|appx|portable)') { $scope = 'machine' } }
     elseif ($pkg.ExitCode -eq 0) { $pkg = Get-WingetPackageInfo -WingetPath $winget -PackageId $id }
+    else {
+      # Keine brauchbare Antwort: trotzdem verlangen; gibt es keinen, lädt die Schleife unten ohne Vorgabe
+      Write-Log -Level Warn -Message ("winget show {0} ohne Ergebnis (Exit {1})" -f $id, $pkg.ExitCode)
+      $scope = 'machine'
+    }
     # Zip-Pakete und Pakete mit Abhaengigkeiten richtet nur "winget install" ein, und das laedt selbst: nicht doppelt laden
     $selfLoading = $pkg.Type -like '*(zip)' -or ($pkg.HasDependencies -and $scope)
   }

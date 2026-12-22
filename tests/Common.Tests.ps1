@@ -111,6 +111,49 @@ Describe 'Invoke-ProcessWithTimeout' {
     $r.ExitCode | Should Be 0
     ($sw.Elapsed.TotalSeconds -lt 12) | Should Be $true
   }
+  It 'verliert auf einem PC mit 2 Kernen keine Ausgabe, wenn nebenher mehrere Programme laufen' {
+    # Eigener Prozess auf 2 Kernen: .NET legt beim Start fest, wie viele Threads sofort bereitstehen (so viele wie Kerne).
+    # Jedes laufende Programm belegt zwei davon mit Lesen.
+    $inner = Join-Path $TestDrive 'zwei-kerne.ps1'
+    $code = @'
+. 'COMMON'
+$busy = foreach ($i in 1..6) {
+  $psi = New-Object Diagnostics.ProcessStartInfo 'ping.exe', '-n 44 127.0.0.1'
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  $p = [Diagnostics.Process]::Start($psi)
+  @{ Process = $p; Readers = @($p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync()) }
+}
+$r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c echo eins& echo zwei' -TimeoutSec 30
+foreach ($b in $busy) { $b.Process.Kill() }
+[Console]::Out.WriteLine(('Exit={0} Ausgabe={1}' -f $r.ExitCode, ($r.Output.Trim() -replace '\s+', ',')))
+[Console]::Out.Flush()
+[Environment]::Exit(0)
+'@
+    $common = (Resolve-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib\Common.ps1')).Path
+    Set-Content -LiteralPath $inner -Value $code.Replace('COMMON', $common) -Encoding UTF8
+    $out = & cmd.exe /c ('start "" /b /wait /affinity 3 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $inner)
+    ($out -join ' ') | Should Match 'Exit=0 Ausgabe=eins,zwei'
+  }
+  Context 'der ganze PC steht kurz still (überlastet)' {
+    $ready = Join-Path $TestDrive 'bereit.txt'; $go = Join-Path $TestDrive 'weiter.txt'
+    Mock Start-Sleep {
+      $script:sleeps++
+      if ($script:sleeps -eq 1) {   # warten, bis der Enkelprozess laeuft (das Programm selbst ist dann schon beendet)
+        for ($i = 0; $i -lt 400 -and -not (Test-Path -LiteralPath $ready); $i++) { [Threading.Thread]::Sleep(50) }
+      } elseif ($script:sleeps -eq 2) {   # Stillstand: laenger als die Ruhezeit, erst danach kommt der Rest der Ausgabe an
+        [Threading.Thread]::Sleep(1500)
+        [IO.File]::WriteAllText($go, 'x')
+      } else { [Threading.Thread]::Sleep(25) }
+    }
+    It 'die Zeit zählt nicht als Ruhe: der Rest der Ausgabe wird noch gelesen' {
+      $child = Join-Path $TestDrive 'enkel.ps1'
+      Set-Content -LiteralPath $child -Encoding UTF8 -Value ("[IO.File]::WriteAllText('{0}', 'x'); while (-not (Test-Path -LiteralPath '{1}')) {{ [Threading.Thread]::Sleep(20) }}; [Console]::Out.WriteLine('REST')" -f $ready, $go)
+      $script:sleeps = 0
+      $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments ('/c start /b powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $child) -TimeoutSec 60
+      $r.ExitCode | Should Be 0
+      $r.Output | Should Match 'REST'
+    }
+  }
   It 'OnTick mit $true ("es geht voran"): die Frist beginnt von vorn' {
     $script:n = 0
     $r = Invoke-ProcessWithTimeout -FilePath 'cmd.exe' -Arguments '/c ping -n 6 127.0.0.1 >nul & exit 4' -TimeoutSec 2 -OnTick { $script:n++; $true }

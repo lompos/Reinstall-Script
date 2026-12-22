@@ -512,6 +512,11 @@ Describe 'Get-WingetPackageInfo (winget show)' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = -1; TimedOut = $true; Output = '' } }
     (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').Applicable | Should Be $false
   }
+  It 'Exit-Code 0 ohne Ausgabe ist keine Antwort (nicht: "kein passender Installer")' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "`r`n" } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be -1
+  }
 }
 
 Describe 'Invoke-MethodDownload – winget: Installer für alle Benutzer, Zip, getarnte Installer' {
@@ -559,6 +564,18 @@ Describe 'Invoke-MethodDownload – winget: Installer für alle Benutzer, Zip, g
     $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
     $yaml.FailMachine = $false
     $r.Ok | Should Be $true; $r.Job.Kind | Should Be 'local'; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 2; $seen[1] | Should Not Match '--scope'
+  }
+  It 'bleibt die Abfrage ohne Antwort, trotzdem zuerst den für alle Benutzer verlangen' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: inno', '  Scope: machine')
+    Mock Get-WingetPackageInfo { @{ ExitCode = -1; Applicable = $false; Type = ''; HasDependencies = $false } }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $false; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 1; $seen[0] | Should Match '--scope machine$'
+    $seen.Clear(); $yaml.FailMachine = $true; $yaml.Lines = @('Installers:', '- InstallerType: inno', '  Scope: user')
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $yaml.FailMachine = $false
+    $r.Ok | Should Be $true; [string]$r.Job.Scope | Should Be ''
     $seen.Count | Should Be 2; $seen[1] | Should Not Match '--scope'
   }
   It 'Zip-Pakete und Pakete mit Abhängigkeiten installiert winget selbst: nicht vorher schon laden' {
