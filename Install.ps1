@@ -1,16 +1,19 @@
 ﻿<#
 .SYNOPSIS
-    Installiert auf einem frischen Windows 10/11 alle Programme aus programme.txt.
+    Installiert auf einem frischen Windows 10/11 die Programme aus der festen Liste (lib\Programme.ps1).
 .DESCRIPTION
     Einstieg des Reinstall-Scripts (Start per Doppelklick auf Start.bat): Parameter, Adminrechte, Einzelinstanz,
-    Phase 0 (Voraussetzungen) mit Live-Anzeige, Inventar ("schon installiert?"), Laufzeiten, alle Programme
-    (parallele Downloads, serielle Installation, Wiederholungen), Zusammenfassung, Log und
+    Phase 0 (Voraussetzungen) mit Live-Anzeige, Inventar ("schon installiert?"), Fenster zum Abwaehlen, Laufzeiten,
+    alle Programme (parallele Downloads, serielle Installation, Wiederholungen), Zusammenfassung, Log und
     Programme_fehlgeschlagen.txt. Die Logik liegt in lib\*.ps1.
-    Exit-Codes: 0 = alles erledigt (im DryRun: alles geplant), 1 = Abbruch (Voraussetzung, Liste, Strg+C, laeuft
-    schon, keine Adminrechte), 2 = fertig, aber Programme fehlgeschlagen bzw. manuell noetig.
+    Exit-Codes: 0 = alles erledigt (im DryRun: alles geplant), 1 = Abbruch (Voraussetzung, Liste, Strg+C,
+    Fenster, laeuft schon, keine Adminrechte), 2 = fertig, aber Programme fehlgeschlagen bzw. manuell noetig.
     Wird die Datei per Dot-Sourcing geladen (Tests), laeuft nichts - es werden nur die Funktionen definiert.
 .PARAMETER ListFile
-    Programmliste (Standard: programme.txt). Ein relativer Pfad gilt relativ zum Script-Ordner.
+    Andere Programmliste statt der festen, z. B. Programme_fehlgeschlagen.txt. Das Auswahlfenster entfaellt dann.
+    Ein relativer Pfad gilt relativ zum Script-Ordner.
+.PARAMETER NoGui
+    Kein Auswahlfenster und keine Rueckfrage: Es wird alles installiert, was in der Liste steht.
 .PARAMETER MaxParallel
     Gleichzeitige Downloads (1..10, Standard 5). Installationen laufen immer nacheinander.
 .PARAMETER Retries
@@ -24,15 +27,16 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$ListFile = 'programme.txt',
+  [string]$ListFile = '',
   [int]$MaxParallel = 5,
   [int]$Retries = 2,
   [switch]$DryRun,
-  [switch]$SkipPrereq
+  [switch]$SkipPrereq,
+  [switch]$NoGui
 )
 
 $Script:InstallMutexName = 'Global\ReinstallScript_Install'
-$Script:InstallLibNames = @('Common.ps1', 'ProgramList.ps1', 'Ui.ps1', 'Detect.ps1', 'Methods.ps1', 'Prereq.ps1', 'Engine.ps1')
+$Script:InstallLibNames = @('Common.ps1', 'Programme.ps1', 'ProgramList.ps1', 'Auswahl.ps1', 'Ui.ps1', 'Detect.ps1', 'Methods.ps1', 'Prereq.ps1', 'Engine.ps1')
 $Script:InstallCtx = $null   # Anzeige-Kontext (PrereqRows, Plain, DryRun, Phase, StartTime, Clock, Laufzeiten-Zeile)
 $Script:InstallQuickEdit = $null   # Ergebnis von Disable-ConsoleQuickEdit (Restore im finally von Invoke-InstallMain)
 $Script:ConsoleApiLoaded = $false
@@ -40,9 +44,9 @@ $Script:ConsoleApiLoaded = $false
 # ================================================================ Reine Hilfsfunktionen (getestet)
 
 function Resolve-ListFilePath {
-  # Relativer Pfad -> gegen den Script-Ordner (nie gegen das Arbeitsverzeichnis); leer -> programme.txt
+  # Relativer Pfad -> gegen den Script-Ordner (nie gegen das Arbeitsverzeichnis); leer -> '' = feste Programmliste
   param([AllowNull()][AllowEmptyString()][string]$ListFile, [Parameter(Mandatory)][string]$ScriptDir)
-  if ([string]::IsNullOrWhiteSpace($ListFile)) { $ListFile = 'programme.txt' }
+  if ([string]::IsNullOrWhiteSpace($ListFile)) { return '' }
   $ListFile = $ListFile.Trim().Trim('"')
   if (-not [IO.Path]::IsPathRooted($ListFile)) { $ListFile = Join-Path $ScriptDir $ListFile }
   return [IO.Path]::GetFullPath($ListFile)
@@ -88,16 +92,19 @@ function Get-ElevationArguments {
   # Befehlszeile fuer den erhoehten Neustart: powershell.exe <das hier>
   param(
     [Parameter(Mandatory)][string]$ScriptPath,
-    [Parameter(Mandatory)][string]$ListFile,
+    [AllowNull()][AllowEmptyString()][string]$ListFile,
     [int]$MaxParallel = 5,
     [int]$Retries = 2,
     [switch]$DryRun,
-    [switch]$SkipPrereq
+    [switch]$SkipPrereq,
+    [switch]$NoGui
   )
-  $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-ArgumentToken $ScriptPath),
-    '-ListFile', (ConvertTo-ArgumentToken $ListFile), '-MaxParallel', [string]$MaxParallel, '-Retries', [string]$Retries)
+  $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-ArgumentToken $ScriptPath))
+  if ($ListFile) { $parts += @('-ListFile', (ConvertTo-ArgumentToken $ListFile)) }
+  $parts += @('-MaxParallel', [string]$MaxParallel, '-Retries', [string]$Retries)
   if ($DryRun) { $parts += '-DryRun' }
   if ($SkipPrereq) { $parts += '-SkipPrereq' }
+  if ($NoGui) { $parts += '-NoGui' }
   return ($parts -join ' ')
 }
 
@@ -222,7 +229,8 @@ function Get-OutputDir {
 function Get-SummaryLines {
   <# Zusammenfassung als Zeilen @{ Text; Color }. Nach Abbruch in Phase 0 (-ProgramsStarted:$false) nur die
      Voraussetzungen und der Grund; sonst Hinweise aus Phase 0 und die Gruppen Erfolgreich, Bereits installiert,
-     (Geplant (DryRun)), Manuell nötig (Grund + Link), Fehlgeschlagen (Grund), Nicht bearbeitet, Neustart ja/nein. #>
+     (Geplant (DryRun)), Abgewählt, Manuell nötig (Grund + Link), Fehlgeschlagen (Grund), Nicht bearbeitet, dann -Notes
+     (was der Nutzer selbst erledigen muss) und Neustart ja/nein. #>
   param(
     [AllowNull()][AllowEmptyCollection()][object[]]$Items,
     [AllowNull()][AllowEmptyCollection()][object[]]$PrereqRows,
@@ -233,7 +241,10 @@ function Get-SummaryLines {
     [AllowNull()][AllowEmptyString()][string]$LogPath,
     [bool]$ProgramsStarted = $true,
     [AllowNull()][AllowEmptyString()][string]$AbortReason,
-    [bool]$Cancelled
+    [bool]$Cancelled,
+    [string]$CancelText = 'Abgebrochen mit Strg+C.',
+    [AllowNull()][AllowEmptyCollection()][string[]]$Deselected,
+    [AllowNull()][AllowEmptyCollection()][string[]]$Notes
   )
   $lines = New-Object System.Collections.ArrayList
   $add = {
@@ -248,7 +259,10 @@ function Get-SummaryLines {
   & $add '' $null
   & $add '==================== Zusammenfassung ====================' ([ConsoleColor]::White)
   if ($DryRun) { & $add 'DryRun: Es wurde nichts installiert und nichts am System verändert.' ([ConsoleColor]::Cyan) }
-  if ($Cancelled) { & $add 'Abgebrochen mit Strg+C.' ([ConsoleColor]::Yellow) }
+  if ($Cancelled) {
+    & $add $CancelText ([ConsoleColor]::Yellow)
+    if (-not $ProgramsStarted) { & $add 'Es wurde kein Programm installiert.' ([ConsoleColor]::Yellow) }
+  }
   if ($AbortReason) { & $add ('Abbruch: ' + $AbortReason) ([ConsoleColor]::Red) }
 
   if (-not $ProgramsStarted) {
@@ -291,6 +305,8 @@ function Get-SummaryLines {
         foreach ($it in $check) { & $add ('  - {0}: {1}' -f $it.Name, $it.Reason) ([ConsoleColor]::Yellow) }
       }
     }
+    $off = @($Deselected | Where-Object { $_ })
+    if ($off.Count -gt 0) { & $add ('Abgewählt ({0}): {1}' -f $off.Count, ($off -join ', ')) $null }
     if ($manual.Count -gt 0) {
       & $add ('Manuell nötig ({0}):' -f $manual.Count) ([ConsoleColor]::DarkYellow)
       foreach ($it in $manual) {
@@ -322,6 +338,11 @@ function Get-SummaryLines {
       }
     } else { & $add 'Fehlgeschlagen (0)' $null }
     if ($open.Count -gt 0) { & $add ('Nicht bearbeitet ({0}): {1}' -f $open.Count, (& $names $open)) ([ConsoleColor]::Yellow) }
+    $todo = @($Notes | Where-Object { $_ })
+    if ($todo.Count -gt 0) {
+      & $add 'Das gibt es nicht über winget, bitte selbst erledigen:' ([ConsoleColor]::Cyan)
+      foreach ($n in $todo) { & $add ('  - ' + $n) ([ConsoleColor]::Cyan) }
+    }
   }
 
   if ($RebootNeeded) { & $add 'Neustart nötig: ja – bitte den PC neu starten' ([ConsoleColor]::Yellow) }
@@ -551,7 +572,7 @@ function Unblock-ScriptFiles {
 # ================================================================ Anzeige (Render-Callback der Engine)
 
 function Show-InstallScreen {
-  <# Zeichnet Kopfzeile, Voraussetzungen und Programme. Ohne echte Konsole (Ausgabe umgeleitet) stattdessen
+  <# Zeichnet Gesamtfortschritt, Voraussetzungen und Programme. Ohne echte Konsole (Ausgabe umgeleitet) stattdessen
      Klartext: jede Programm-Zeile einmal, sobald sie einen Endstatus erreicht. Wirft nie. #>
   param($State)
   $ctx = $Script:InstallCtx
@@ -562,12 +583,12 @@ function Show-InstallScreen {
     $items = @($State.Items.Values)
     $c = Get-RunCounts -Items $items
     $note = [string]$State.Note
-    if (-not $note) { $note = [string]$ctx.Phase }
-    if ($ctx.DryRun) { $note = 'DryRun' + $(if ($note) { ' | ' + $note } else { '' }) }
-    $header = Format-Header -Done $c.Done -Total $c.Total -Failed $c.Failed -Elapsed ((Get-Date) - $ctx.StartTime) -Note $note
+    if (-not $note -and $ctx.Phase -eq 'Auswahl') { $note = 'Bitte im Fenster auswählen' }
+    if ($ctx.DryRun) { $note = 'DryRun' + $(if ($note) { ' · ' + $note } else { '' }) }
+    $head = @{ Title = [string]$ctx.Title; Done = $c.Done; Total = $c.Total; Failed = $c.Failed; Elapsed = ($(if ($ctx.WaitSince) { $ctx.WaitSince } else { Get-Date }) - $ctx.StartTime); Note = $note }
     $rows = [hashtable[]]@($ctx.PrereqRows)
-    if (@('Voraussetzungen', 'Inventar') -notcontains [string]$ctx.Phase) { $rows = [hashtable[]]@(Compress-PrereqRows -Rows $rows) }
-    Write-Screen -Header $header -PrereqRows $rows -Items ([hashtable[]]$items)
+    if (@('Voraussetzungen', 'Inventar', 'Auswahl') -notcontains [string]$ctx.Phase) { $rows = [hashtable[]]@(Compress-PrereqRows -Rows $rows) }
+    Write-Screen -Head $head -PrereqRows $rows -Items ([hashtable[]]$items)
   } catch {
     if (-not $ctx.RenderError) { $ctx.RenderError = $true; Write-Log -Level Warn -Message ('Anzeige: ' + $_.Exception.Message) }
   }
@@ -740,15 +761,11 @@ function Invoke-ToolDiscovery {
     })
 }
 
-function Invoke-ProgramPhase {
-  <# Inventar -> Laufzeiten (ein Durchlauf) -> Programme. Was dabei scheitert, kommt erst danach noch einmal dran - auch
-     Laufzeiten: Deren Wiederholungen (mit Pausen) hielten sonst alle Programme auf. #>
-  param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Runtimes, [int]$MaxParallel, [int]$Retries)
-  $ctx = $Script:InstallCtx
+function Invoke-InventoryStep {
+  # Was ist schon da? Erkannte Programme stehen danach auf 'Bereits installiert'. Fenster und Installation nutzen dieses Ergebnis.
+  param([Parameter(Mandatory)]$State)
   $tools = $State.Tools
-  $render = { param($s) Show-InstallScreen -State $s }
-
-  $ctx.Phase = 'Inventar'
+  $Script:InstallCtx.Phase = 'Inventar'
   [void](Invoke-PrereqStep -State $State -Name 'Inventar' -Action {
       $inv = $null
       try { $inv = Get-InstalledInventory -WingetPath ([string]$tools.Winget) -ChocoPath ([string]$tools.Choco) }
@@ -760,7 +777,54 @@ function Invoke-ProgramPhase {
         New-PrereqItem -Name 'Inventar' -Status 'Erfolgreich' -Progress 100 -Message ('{0} von {1} Programmen bereits installiert' -f $n, $State.Items.Count)
       }
     })
-  if ($State.Cancel) { return }
+}
+
+function Invoke-SelectionPhase {
+  <# Fenster zum Abwaehlen (Ersatz: Auswahl in der Konsole). Abgewaehltes verschwindet aus State.Items: Es zaehlt nirgends
+     mit, ist kein Fehler und kommt nicht in Programme_fehlgeschlagen.txt. Rueckgabe: @{ Cancelled; Programs = was uebrig
+     bleibt (ausgewaehlt oder schon installiert); Deselected = Namen }. #>
+  param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][object[]]$Programs)
+  $ctx = $Script:InstallCtx
+  $ctx.Phase = 'Auswahl'
+  $idx = Add-PrereqRow -Name 'Auswahl' -Message 'Bitte im Fenster auswählen, was installiert werden soll'
+  Show-InstallScreen -State $State
+  $entries = @(New-SelectionEntries -Items @(foreach ($p in $Programs) { $State.Items[[string]$p.Key] }))
+  $wait = [Diagnostics.Stopwatch]::StartNew()
+  $ctx.WaitSince = Get-Date   # die Laufzeit steht, solange das Script auf den Nutzer wartet
+  $sel = Invoke-ProgramSelection -Entries $entries -OnTick { Invoke-MainTick } -BeforeConsole {
+    # Ohne sichtbare Konsole saehe niemand die Frage, das Script wartete fuer immer
+    if ($Script:InstallCtx.Plain) { throw 'Das Auswahlfenster lässt sich nicht öffnen. Ohne Auswahl starten: Start.bat -NoGui' }
+    Restore-Screen
+    Clear-Host
+  }
+  if ($sel.Via -eq 'Konsole') { Initialize-Screen }
+  $ctx.StartTime = $ctx.StartTime + $wait.Elapsed
+  $ctx.WaitSince = $null
+
+  if ($sel.Action -eq 'Cancel') {
+    Write-Log -Level Warn -Message ('Auswahl ({0}): abgebrochen' -f $sel.Via)
+    Set-PrereqRow -Index $idx -Item (New-PrereqItem -Name 'Auswahl' -Status 'Manuell nötig' -Progress 100 -Message 'abgebrochen')
+    return @{ Cancelled = $true; Programs = @(); Deselected = @() }
+  }
+  $keep = @($entries | Where-Object { $_.Installed -or $sel.Keys -contains $_.Key } | ForEach-Object { [string]$_.Key })
+  $left = @($Programs | Where-Object { $keep -contains [string]$_.Key })
+  $off = @($Programs | Where-Object { $keep -notcontains [string]$_.Key })
+  # Laufzeiten, die nur ein abgewaehltes Programm ueber needs: verlangt hat, fallen mit weg
+  $needed = $keep + @(Get-RuntimePrograms -Programs $left | ForEach-Object { [string]$_.Key })
+  foreach ($k in @($State.Items.Keys)) { if ($needed -notcontains $k) { $State.Items.Remove($k) } }
+  $names = @($off | ForEach-Object { Get-ShortName $_.Name })
+  $msg = '{0} ausgewählt, {1} abgewählt' -f @($sel.Keys).Count, $off.Count
+  Write-Log -Message ('Auswahl ({0}): {1}{2}' -f $sel.Via, $msg, $(if ($off.Count) { ': ' + ($names -join ', ') }))
+  Set-PrereqRow -Index $idx -Item (New-PrereqItem -Name 'Auswahl' -Status 'Erfolgreich' -Progress 100 -Message $msg)
+  return @{ Cancelled = $false; Programs = $left; Deselected = $names }
+}
+
+function Invoke-ProgramPhase {
+  <# Laufzeiten (ein Durchlauf) -> Programme. Was dabei scheitert, kommt erst danach noch einmal dran - auch
+     Laufzeiten: Deren Wiederholungen (mit Pausen) hielten sonst alle Programme auf. #>
+  param([Parameter(Mandatory)]$State, [AllowEmptyCollection()][object[]]$Runtimes, [int]$MaxParallel, [int]$Retries)
+  $ctx = $Script:InstallCtx
+  $render = { param($s) Show-InstallScreen -State $s }
 
   # Laufzeiten zuerst (aus der Liste und ueber needs: angefordert)
   $runtimeKeys = @(@($Runtimes) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Key } |
@@ -798,22 +862,25 @@ function Complete-RuntimeRow {
 # ================================================================ Ablauf
 
 function Invoke-InstallRun {
-  <# Lauf nach Elevation und Mutex (Libs sind geladen): Log, Liste, Anzeige, Phase 0, Programme; im finally
+  <# Lauf nach Elevation und Mutex (Libs sind geladen): Log, Liste, Anzeige, Phase 0, Inventar, Auswahl, Programme; im finally
      Stop-Engine, Anzeige zuruecksetzen, Zusammenfassung, Programme_fehlgeschlagen.txt. Rueckgabe: Exit-Code. #>
-  param([string]$ScriptDir, [string]$ListPath, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq, [bool]$IsAdmin)
+  param([string]$ScriptDir, [string]$ListPath, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq, [bool]$IsAdmin, [bool]$NoGui)
   $plain = $true
   try { $plain = [Console]::IsOutputRedirected } catch { $plain = $true }
   $outDir = Get-OutputDir -ScriptDir $ScriptDir
   $logPath = Initialize-Log -Directory (Join-Path $outDir 'logs')
   $version = ''
   try { $vf = Join-Path $ScriptDir 'VERSION.txt'; if (Test-Path -LiteralPath $vf) { $version = ([IO.File]::ReadAllText($vf)).Trim() } } catch { }
-  Write-Log -Message ('Install.ps1 {0}: ListFile={1} MaxParallel={2} Retries={3} DryRun={4} SkipPrereq={5} Admin={6} Ordner={7} PS={8}' -f
-    $version, $ListPath, $MaxParallel, $Retries, $DryRun, $SkipPrereq, $IsAdmin, $ScriptDir, $PSVersionTable.PSVersion)
+  Write-Log -Message ('Install.ps1 {0}: ListFile={1} MaxParallel={2} Retries={3} DryRun={4} SkipPrereq={5} NoGui={6} Admin={7} Ordner={8} PS={9}' -f
+    $version, $(if ($ListPath) { $ListPath } else { '(feste Liste)' }), $MaxParallel, $Retries, $DryRun, $SkipPrereq, $NoGui, $IsAdmin, $ScriptDir, $PSVersionTable.PSVersion)
 
   # Liste
   $programs = @()
   $listError = ''
-  if (-not (Test-Path -LiteralPath $ListPath -PathType Leaf)) {
+  if (-not $ListPath) {
+    $programs = @(Get-BuiltInPrograms)
+    if ($programs.Count -eq 0) { $listError = 'Die feste Programmliste ist leer: ' + (Join-Path $ScriptDir 'lib\Programme.ps1') }
+  } elseif (-not (Test-Path -LiteralPath $ListPath -PathType Leaf)) {
     $listError = 'Programmliste nicht gefunden: {0}' -f $ListPath
   } else {
     try { $programs = @(Read-ProgramList -Path $ListPath) } catch { $listError = 'Programmliste nicht lesbar: {0} ({1})' -f $ListPath, $_.Exception.Message }
@@ -822,7 +889,7 @@ function Invoke-InstallRun {
   if ($listError) {
     Write-Log -Level Error -Message $listError
     Write-Host $listError -ForegroundColor Red
-    Write-Host 'programme.txt muss im selben Ordner wie Start.bat liegen (oder: Start.bat -ListFile <Datei>).'
+    if ($ListPath) { Write-Host 'Ohne -ListFile nimmt Start.bat die feste Programmliste.' }
     Write-Host ('Log: {0}' -f $logPath)
     return 1
   }
@@ -838,8 +905,8 @@ function Invoke-InstallRun {
   $Script:InstallCtx = @{
     State = $state
     PrereqRows = (New-Object System.Collections.ArrayList); Plain = $plain; DryRun = $DryRun; Phase = 'Voraussetzungen'
-    StartTime = (Get-Date); Clock = [Diagnostics.Stopwatch]::StartNew()
-    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+    Title = ('Reinstall-Script ' + $version).Trim(); StartTime = (Get-Date); Clock = [Diagnostics.Stopwatch]::StartNew()
+    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false; WaitSince = $null
   }
 
   # QuickEdit aus (Markieren im Fenster friert sonst die Ausgabe ein); wiederhergestellt wird im finally von Invoke-InstallMain
@@ -864,13 +931,13 @@ function Invoke-InstallRun {
   if (-not $DryRun) { Remove-OldWorkDirs }   # vor der Pruefung des freien Speicherplatzes
   if (-not $DryRun -and -not (Set-KeepAwake -On $true)) { Write-Log -Level Warn -Message 'Energiesparmodus lässt sich nicht verhindern' }
   $oldPriority = Set-RunPriority -Class 'AboveNormal'
-  $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false
+  $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false; $declined = $false; $deselected = @()
   $screenOn = $false; $ctrlCSet = $false; $prevCtrlC = $false
   try {
     if ($plain) {
       $mode = ''
       if ($DryRun) { $mode = ' (DryRun)' }
-      Write-Host ('Reinstall-Script{0}: {1} Programme aus {2}' -f $mode, $allPrograms.Count, $ListPath)
+      Write-Host ('Reinstall-Script{0}: {1} Programme aus {2}' -f $mode, $allPrograms.Count, $(if ($ListPath) { $ListPath } else { 'der festen Liste' }))
     } else {
       Initialize-Screen
       $screenOn = $true
@@ -888,7 +955,15 @@ function Invoke-InstallRun {
     Write-Log -Message ('Werkzeuge: winget={0} ({1}, download={2}) choco={3} chocoInstallierbar={4}' -f
       $state.Tools.Winget, $state.Tools.WingetVersion, $state.Tools.WingetCanDownload, $state.Tools.Choco, $state.Tools.ChocoInstallable)
 
-    if (-not $aborted -and -not $state.Cancel) {
+    if (-not $aborted -and -not $state.Cancel) { Invoke-InventoryStep -State $state }
+    if (-not $aborted -and -not $state.Cancel -and -not $ListPath -and -not $NoGui) {
+      if (Test-InteractiveConsole) {
+        $sel = Invoke-SelectionPhase -State $state -Programs $programs
+        $declined = [bool]$sel.Cancelled; $deselected = @($sel.Deselected)
+        $runtimes = @(Get-RuntimePrograms -Programs @($sel.Programs))
+      } else { Write-Log -Message 'Auswahl: übersprungen, niemand da zum Auswählen (Eingabe umgeleitet) - alle Programme' }
+    }
+    if (-not $aborted -and -not $declined -and -not $state.Cancel) {
       $programsStarted = $true
       Invoke-ProgramPhase -State $state -Runtimes $runtimes -MaxParallel $MaxParallel -Retries $Retries
     }
@@ -900,7 +975,9 @@ function Invoke-InstallRun {
     $Script:MainTick = $null
     if (-not $DryRun) { [void](Set-KeepAwake -On $false) }
     if ($oldPriority) { [void](Set-RunPriority -Class $oldPriority) }
-    $cancelled = [bool]$state.Cancel
+    $cancelText = 'Abgebrochen mit Strg+C.'
+    if ($declined -and -not $state.Cancel) { $cancelText = 'Abgebrochen in der Auswahl.' }
+    $cancelled = ([bool]$state.Cancel -or $declined)
     try { Stop-Engine -State $state } catch { Write-Log -Level Error -Message ('Stop-Engine: ' + $_.Exception.Message) }
     if ($screenOn) { Restore-Screen }
     if ($ctrlCSet) { try { [Console]::TreatControlCAsInput = $prevCtrlC } catch { } }
@@ -917,7 +994,8 @@ function Invoke-InstallRun {
   $retryArg = 'Programme_fehlgeschlagen.txt'
   if ($outDir -ne $ScriptDir) { $retryArg = '"{0}"' -f (Join-Path $outDir $retryArg) }
   $lines = @(Get-SummaryLines -Items $items -PrereqRows @($Script:InstallCtx.PrereqRows) -RebootNeeded $reboot -DryRun $DryRun `
-      -FailedListPath $failedPath -RetryListArg $retryArg -LogPath $logPath -ProgramsStarted $programsStarted -AbortReason $abortReason -Cancelled $cancelled)
+      -FailedListPath $failedPath -RetryListArg $retryArg -LogPath $logPath -ProgramsStarted $programsStarted -AbortReason $abortReason -Cancelled $cancelled `
+      -CancelText $cancelText -Deselected $deselected -Notes $(if (-not $ListPath -and -not $cancelled) { $Script:ProgrammHinweise }))
   if ($outDir -ne $ScriptDir) { $lines += @{ Text = ('Der Ordner des Scripts ist nicht beschreibbar, deshalb liegen die Dateien in: ' + $outDir); Color = [ConsoleColor]::Yellow } }
   Write-InstallLines -Lines $lines
   $code = Get-InstallExitCode -Items $items -Aborted ($aborted -or $cancelled)
@@ -928,7 +1006,7 @@ function Invoke-InstallRun {
 function Invoke-InstallMain {
   <# Parameter normalisieren, ggf. als Administrator neu starten, Dateien entsperren, Einzelinstanz, Libs laden,
      Lauf, Mutex freigeben, auf Taste warten. Rueckgabe: Exit-Code. #>
-  param([string]$ScriptPath, [string]$ScriptDir, [string]$ListFile, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq)
+  param([string]$ScriptPath, [string]$ScriptDir, [string]$ListFile, [int]$MaxParallel, [int]$Retries, [bool]$DryRun, [bool]$SkipPrereq, [bool]$NoGui)
   $ProgressPreference = 'SilentlyContinue'
   $listPath = Resolve-ListFilePath -ListFile $ListFile -ScriptDir $ScriptDir
   $MaxParallel = Limit-IntRange -Value $MaxParallel -Min 1 -Max 10
@@ -938,7 +1016,7 @@ function Invoke-InstallMain {
   try {
     $isAdmin = Test-InstallIsAdmin
     if (Test-ElevationNeeded -IsAdmin $isAdmin -DryRun $DryRun) {
-      $argLine = Get-ElevationArguments -ScriptPath $ScriptPath -ListFile $listPath -MaxParallel $MaxParallel -Retries $Retries -SkipPrereq:$SkipPrereq
+      $argLine = Get-ElevationArguments -ScriptPath $ScriptPath -ListFile $listPath -MaxParallel $MaxParallel -Retries $Retries -SkipPrereq:$SkipPrereq -NoGui:$NoGui
       try {
         Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argLine -Verb RunAs -ErrorAction Stop | Out-Null
         return 0
@@ -986,7 +1064,7 @@ function Invoke-InstallMain {
     $code = 1
     try {
       $code = @(Invoke-InstallRun -ScriptDir $ScriptDir -ListPath $listPath -MaxParallel $MaxParallel -Retries $Retries `
-          -DryRun $DryRun -SkipPrereq $SkipPrereq -IsAdmin $isAdmin)[-1]
+          -DryRun $DryRun -SkipPrereq $SkipPrereq -IsAdmin $isAdmin -NoGui $NoGui)[-1]
     } finally {
       # Konsolenmodus (QuickEdit) zurueck und Mutex frei, bevor auf eine Taste gewartet wird: ein offenes Fenster am
       # Ende blockiert keinen neuen Lauf
@@ -1013,7 +1091,7 @@ if ($MyInvocation.InvocationName -ne '.') {
   $exitCode = 1
   try {
     $exitCode = @(Invoke-InstallMain -ScriptPath $PSCommandPath -ScriptDir $PSScriptRoot -ListFile $ListFile -MaxParallel $MaxParallel `
-        -Retries $Retries -DryRun ([bool]$DryRun) -SkipPrereq ([bool]$SkipPrereq))[-1]
+        -Retries $Retries -DryRun ([bool]$DryRun) -SkipPrereq ([bool]$SkipPrereq) -NoGui ([bool]$NoGui))[-1]
   } catch {
     Write-Host ('Unerwarteter Fehler: ' + $_.Exception.Message) -ForegroundColor Red
     try { Write-Log -Level Error -Message ('Unerwarteter Fehler: ' + $_.Exception.Message + ' | ' + $_.ScriptStackTrace) } catch { }
