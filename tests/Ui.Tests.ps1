@@ -48,6 +48,19 @@ Describe 'Format-StatusRow' {
   }
 }
 
+Describe 'Geladen und in der Warteschlange: wartet, lädt nicht mehr' {
+  $wait = @{ Name = 'Foo'; Status = 'Lädt herunter'; HandedOver = $true; Progress = 100; Method = 'winget'; Attempt = 1; MaxAttempts = 3; Message = 'geladen, wartet auf Installation' }
+  $load = @{ Name = 'Bar'; Status = 'Lädt herunter'; HandedOver = $false; Progress = 40; Method = 'winget'; Attempt = 1; MaxAttempts = 3 }
+  It 'steht als Wartend da, sonst sieht es nach mehr als 5 Downloads gleichzeitig aus' {
+    Format-StatusRow -Item $wait -Width 120 | Should Match '^Foo\s+Wartend\s+\[#+\] 100%'
+    Format-StatusRow -Item $load -Width 120 | Should Match '^Bar\s+Lädt herunter\s'
+    @(Get-ScreenLines -Header 'h' -PrereqRows @() -Items @($wait) -Width 120 -Height 20)[-1].Color | Should Be ([ConsoleColor]::Gray)
+  }
+  It 'macht in einem kleinen Fenster Platz für das, was wirklich läuft' {
+    (Select-VisibleRows -Items @($wait, $wait, $wait, $load) -MaxRows 2).Rows[0].Name | Should Be 'Bar'
+  }
+}
+
 Describe 'Get-StatusColor' {
   It 'Fehlgeschlagen ist rot' { Get-StatusColor -Status 'Fehlgeschlagen' | Should Be ([ConsoleColor]::Red) }
   It 'liefert alle festgelegten Farben' {
@@ -103,6 +116,23 @@ Describe 'Select-VisibleRows' {
   }
 }
 
+Describe 'Compress-PrereqRows (Platz für die Programme)' {
+  It 'fasst Erledigtes zusammen, Warnungen und Laufendes bleiben' {
+    $rows = @(
+      @{ Name='System'; Status='Erfolgreich'; Message='Windows 11' }, @{ Name='Neustart'; Status='Manuell nötig'; Message='Warnung: Neustart ausstehend' },
+      @{ Name='winget'; Status='Erfolgreich'; Message='1.30' }, @{ Name='Laufzeiten'; Status='Installiert gerade'; Message='3/8 fertig' }
+    )
+    $c = @(Compress-PrereqRows -Rows $rows)
+    ($c | ForEach-Object { $_.Name }) -join '|' | Should Be '2 erledigt|Neustart|Laufzeiten'
+    $c[0].Status | Should Be 'Erfolgreich'
+    $c[0].Message | Should Be 'System, winget'
+  }
+  It 'eine einzelne Zeile oder keine bleibt, wie sie ist' {
+    @(Compress-PrereqRows -Rows @(@{ Name='System'; Status='Erfolgreich'; Message='x' }))[0].Name | Should Be 'System'
+    @(Compress-PrereqRows -Rows @()).Count | Should Be 0
+  }
+}
+
 Describe 'Get-ScreenLines (50+ Programme, kleines Fenster)' {
   $items = @(1..60 | ForEach-Object { @{ Key="k$_"; Name="Programm $_"; Status='Erfolgreich'; Progress=100; Method='winget'; Attempt=1; MaxAttempts=3; Message='' } })
   $items[10].Status = 'Lädt herunter'
@@ -139,6 +169,98 @@ Describe 'Get-ScreenLines (50+ Programme, kleines Fenster)' {
     $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items @($items[40]) -Width 120 -Height 40)
     $row = $lines | Where-Object { $_.Text -match 'Programm 41' }
     $row.Color | Should Be ([ConsoleColor]::Red)
+  }
+}
+
+Describe 'Write-Screen: ein Bild, ein Schreibvorgang' {
+  # Bei voll ausgelasteter CPU wartet jeder einzelne Konsolenaufruf. Zeile für Zeile stand die Anzeige so bis zu 24 s still.
+  $script:Blocks = New-Object System.Collections.ArrayList
+  $script:Win = @{ Width = 100; Height = 30; Top = 5; Attributes = 7 }
+  Mock Get-ScreenWindow { $script:Win }
+  Mock Write-ScreenBlock { [void]$script:Blocks.Add(@{ Top = $Top; Rows = $Rows; Colors = $Colors }); $true }
+  Mock Clear-Host { }
+  function New-TestRows { param([int]$Count) 1..$Count | ForEach-Object { @{ Key = "k$_"; Name = "Programm $_"; Status = 'Wartend'; Progress = 0; Method = ''; Attempt = 1; MaxAttempts = 3; Message = '' } } }
+
+  It 'alle geänderten Zeilen in einem Aufruf, Unverändertes gar nicht' {
+    $items = @(New-TestRows 10)
+    $script:Blocks.Clear(); Initialize-Screen
+    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    $script:Blocks.Count | Should Be 1
+    $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items $items -Width 99 -Height 30)
+    $script:Blocks[0].Top | Should Be 5
+    $script:Blocks[0].Rows.Count | Should Be $lines.Count
+    @($script:Blocks[0].Rows | Where-Object { $_.Length -ne 99 }).Count | Should Be 0   # letzte Spalte bleibt frei
+
+    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    $script:Blocks.Count | Should Be 1
+
+    $items[3].Status = 'Erfolgreich'
+    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    $script:Blocks.Count | Should Be 2
+    $script:Blocks[1].Rows.Count | Should Be 1
+    $script:Blocks[1].Rows[0] | Should Match '^Programm 4 '
+    $script:Blocks[1].Colors[0] | Should Be ([ConsoleColor]::Green)
+    $script:Blocks[1].Top | Should Be (5 + [array]::IndexOf(@($lines | ForEach-Object { $_.Text -match '^Programm 4 ' }), $true))
+  }
+  It 'werden es weniger Zeilen, werden die alten geleert' {
+    $items = @(New-TestRows 10)
+    $script:Blocks.Clear(); Initialize-Screen
+    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    Write-Screen -Header 'H' -PrereqRows @() -Items @($items[0..6])
+    $script:Blocks.Count | Should Be 2
+    $script:Blocks[1].Rows.Count | Should Be 3
+    ($script:Blocks[1].Rows -join '').Trim() | Should Be ''
+  }
+  It 'die letzte Fensterzeile bleibt frei' {
+    $script:Win = @{ Width = 100; Height = 12; Top = 0; Attributes = 7 }
+    $script:Blocks.Clear(); Initialize-Screen
+    Write-Screen -Header 'H' -PrereqRows @() -Items @(New-TestRows 60)
+    $script:Blocks.Count | Should Be 1
+    ($script:Blocks[0].Rows.Count -le 11) | Should Be $true
+  }
+}
+
+Describe 'Write-Screen in einem echten Konsolenfenster' {
+  # Verstecktes Fenster: zwei Bilder zeichnen und den Inhalt samt Farben zurücklesen
+  $code = @'
+param([string]$Lib, [string]$Out, [string]$Mode)
+try {
+  . (Join-Path $Lib 'Common.ps1'); . (Join-Path $Lib 'Ui.ps1')
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false   # wie Install.ps1
+  $block = ${function:Write-ScreenBlock}; $used = @()
+  function Write-ScreenBlock { if ($Mode -eq 'zeilenweise') { return $false }; $r = & $block @args; $script:used += $r; return $r }
+  $items = @(1..14 | ForEach-Object { @{ Key = "k$_"; Name = "Programm $_ äöüß – …"; Status = 'Wartend'; Progress = 0; Method = 'winget'; Attempt = 1; MaxAttempts = 3; Message = '' } })
+  Initialize-Screen
+  Write-Screen -Header 'Bild 1' -PrereqRows @() -Items $items
+  $items[2].Status = 'Erfolgreich'; $items[2].Progress = 100; $items[5].Status = 'Fehlgeschlagen'
+  Write-Screen -Header 'Bild 2' -PrereqRows @() -Items @($items[0..9])
+  $w = [Console]::WindowWidth; $h = [Console]::WindowHeight; $top = [Console]::WindowTop
+  $want = @(Get-ScreenLines -Header 'Bild 2' -PrereqRows @() -Items @($items[0..9]) -Width ($w - 1) -Height $h)
+  $cells = $Host.UI.RawUI.GetBufferContents((New-Object Management.Automation.Host.Rectangle 0, $top, ($w - 1), ($top + 19)))
+  $bad = @()
+  if ($Mode -ne 'zeilenweise' -and ($used -join ',') -ne 'True,True') { $bad += 'Block-Aufrufe: ' + ($used -join ',') }
+  for ($r = 0; $r -lt 20; $r++) {
+    $text = ''; $colors = @{}
+    for ($c = 0; $c -lt $w; $c++) { $text += $cells[$r, $c].Character; if ($cells[$r, $c].Character -ne ' ') { $colors[[string]$cells[$r, $c].ForegroundColor] = 1 } }
+    $exp = ''; $col = ''
+    if ($r -lt $want.Count) { $exp = $want[$r].Text.TrimEnd(); $col = [string]$want[$r].Color }
+    if ($text.TrimEnd() -cne $exp) { $bad += "Zeile ${r}: '$($text.TrimEnd())' statt '$exp'" }
+    if ($exp -and (@($colors.Keys) -join ',') -ne $col) { $bad += "Zeile ${r}: Farbe $(@($colors.Keys) -join ',') statt $col" }
+  }
+  $res = if ($bad.Count) { $bad -join '; ' } else { 'ok' }
+} catch { $res = 'Fehler: ' + $_ }
+[IO.File]::WriteAllText($Out, $res)
+'@
+  $inner = Join-Path $TestDrive 'fenster.ps1'
+  Set-Content -LiteralPath $inner -Value $code -Encoding UTF8
+  $lib = (Resolve-Path "$PSScriptRoot\..\lib").Path
+  foreach ($mode in 'ein Aufruf', 'zeilenweise') {
+    It "Text und Farben stehen richtig da ($mode)" {
+      $out = Join-Path $TestDrive ($mode + '.txt')
+      $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Lib "{1}" -Out "{2}" -Mode "{3}"' -f $inner, $lib, $out, $mode)
+      $p.WaitForExit(60000) | Should Be $true
+      [IO.File]::ReadAllText($out) | Should Be 'ok'
+    }
   }
 }
 

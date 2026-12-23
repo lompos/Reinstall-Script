@@ -5,7 +5,8 @@
    (Reinstall-Script-<Version>.zip unter "Releases" > "Assets").
 
 2. ZIP entpacken: Rechtsklick auf die Datei > "Alle extrahieren".
-   Nicht direkt aus der ZIP heraus starten.
+   Nicht direkt aus der ZIP heraus starten und nicht von einem Netzlaufwerk,
+   sondern von der Festplatte (z. B. vom Desktop).
 
 3. Optional: programme.txt anpassen (eine Programm-ID pro Zeile; Kommentare
    beginnen mit #). Standardmäßig wird die mitgelieferte Liste installiert.
@@ -14,10 +15,27 @@
    - Meldet Windows "Der Computer wurde durch Windows geschützt": auf
      "Weitere Informationen" klicken, dann "Trotzdem ausführen".
    - Die Administrator-Abfrage mit "Ja" bestätigen.
+   - Danach läuft alles von allein. Der PC geht so lange nicht in den
+     Energiesparmodus. Abbrechen: Strg+C.
+   - Zeigt ein Installer trotzdem ein eigenes Fenster, einfach beantworten oder
+     schließen. Sonst wartet das Script darauf bis zu 20 Minuten und macht dann
+     mit dem nächsten Programm weiter.
 
 5. Am Ende die Zusammenfassung lesen und den Rechner bei Bedarf neu starten.
-   Programme, die nicht installiert werden konnten, stehen in
-   Programme_fehlgeschlagen.txt. Nur diese erneut versuchen mit:
+   Was nicht geklappt hat, wurde am Ende schon automatisch noch einmal
+   versucht. Der Rest steht in Programme_fehlgeschlagen.txt.
+
+Weitere Möglichkeiten
+---------------------
+Im Explorer den Ordner öffnen, oben in die Adresszeile klicken, cmd eintippen
+und Enter drücken. Dann eingeben:
+
+   Nur die fehlgeschlagenen Programme noch einmal versuchen:
        Start.bat -ListFile Programme_fehlgeschlagen.txt
 
-Protokolle liegen im Ordner "logs".
+   Nur zeigen, was passieren würde, ohne etwas zu ändern:
+       Start.bat -DryRun
+
+Protokolle liegen im Ordner "logs". Lässt sich in den Ordner nicht schreiben
+(z. B. schreibgeschützter USB-Stick), liegen Protokolle und Fehlerliste unter
+C:\Users\<dein Name>\Reinstall-Script.

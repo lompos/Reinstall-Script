@@ -5,8 +5,9 @@
 # Ablauf je Programm: Get-MethodChain -> pro Methode Invoke-MethodDownload (im Download-Pool, parallel) -> Job in
 # die Warteschlange -> Invoke-InstallJob (ein einziger Installations-Runspace, seriell).
 
-# Programme, die nicht als Admin installiert werden duerfen (laufen per Invoke-AsLimitedUser)
-$Script:NonAdminPackages = @('Spotify.Spotify')
+# Programme, die nicht als Admin installiert werden duerfen oder sollen (laufen per Invoke-AsLimitedUser).
+# Roblox richtet sich sonst fuer alle Benutzer ein; ueblich ist die Installation im Benutzerprofil.
+$Script:NonAdminPackages = @('Spotify.Spotify', 'Roblox.Roblox')
 
 # Bekannte Chocolatey-Paketnamen (alle am 20.12.2026 in der Paketquelle mit passendem Titel geprueft).
 # Eintraege hier werden ohne Suche und Titelpruefung benutzt. Unsicher -> kein Eintrag (choco wird dann nur mit
@@ -59,6 +60,7 @@ $Script:DirectSources = @{
 }
 
 $Script:WingetIdPattern   = '^[A-Za-z0-9][\w.+-]*$'
+$Script:StoreIdPattern    = '^(9[A-Z0-9]{11}|XP[A-Z0-9]{12})$'   # Produkt-IDs aus dem Microsoft Store (Quelle msstore)
 $Script:ChocoNamePattern  = '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
 # Aus diesen (oder Zahlen-/kurzen) Teilen wird nie ein choco-Paketname geraten
 $Script:ChocoGuessBlocklist = @('x64', 'x86', 'arm64', 'eu', 'na', 'lts', 'jdk', 'jre', 'sdk', 'cli', 'app', 'apps', 'client', 'launcher',
@@ -84,17 +86,44 @@ foreach ($e in @(
     @(1638,       'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # ERROR_PRODUCT_VERSION (VC++/.NET-Redistributables)
     @(0x80070666, 'AlreadyInstalled', $false, $false, 'Neuere Version bereits installiert'),   # HRESULT dazu (-2147023258)
     @(0x8A150014, 'NotFound',         $false, $false, 'Kein passendes Paket gefunden'),
+    @(0x8A150010, 'NotFound',         $false, $false, 'Kein passender Installer für dieses System'),
+    @(0x8A150016, 'NotFound',         $false, $false, 'Paket nicht eindeutig'),
+    @(0x8A150017, 'NotFound',         $false, $false, 'Keine Paketbeschreibung gefunden'),
     @(1618,       'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150102, 'Busy',             $true,  $false, 'Eine andere Installation läuft gerade'),
     @(0x8A150101, 'Busy',             $true,  $false, 'Programm läuft gerade und muss geschlossen werden'),
     @(0x8A150103, 'Busy',             $true,  $false, 'Eine Datei wird gerade benutzt'),
     @(0x8A150111, 'Busy',             $true,  $false, 'Programm wird von einer anderen Anwendung benutzt'),
+    @(0x8A15006D, 'Busy',             $true,  $false, 'Ein benötigter Dienst ist gerade nicht verfügbar'),
     @(0x8A150107, 'NoNetwork',        $true,  $false, 'Keine Netzwerkverbindung'),
     @(0x8A150008, 'NoNetwork',        $true,  $false, 'Download fehlgeschlagen'),
+    @(0x8A15002E, 'NoNetwork',        $true,  $false, 'Download unvollständig'),
+    @(0x8A150086, 'NoNetwork',        $true,  $false, 'Download leer'),
+    @(0x8A15000F, 'NoNetwork',        $true,  $false, 'Paketquelle hat keine Daten'),
+    @(0x8A150012, 'NoNetwork',        $true,  $false, 'Paketquelle ist nicht eingerichtet'),
+    @(0x8A150045, 'NoNetwork',        $true,  $false, 'Paketquelle nicht erreichbar'),
+    @(0x8A15004B, 'NoNetwork',        $true,  $false, 'Paketquelle nicht erreichbar'),
+    @(0x8A15005E, 'NoNetwork',        $true,  $false, 'Zertifikat der Paketquelle passt nicht (Virenscanner/Proxy?)'),
+    @(0x80072EE2, 'NoNetwork',        $true,  $false, 'Server antwortet nicht (Zeitüberschreitung)'),   # WinINet: Timeout
+    @(0x80072EE7, 'NoNetwork',        $true,  $false, 'Server nicht gefunden (DNS)'),                   # WinINet: Name nicht aufgeloest
+    @(0x80072EFD, 'NoNetwork',        $true,  $false, 'Keine Verbindung zum Server'),                   # WinINet: kein Verbindungsaufbau
+    @(0x80072F8F, 'NoNetwork',        $true,  $false, 'Sichere Verbindung gescheitert (Uhrzeit prüfen)'),
     @(0x8A150105, 'DiskFull',         $false, $false, 'Zu wenig Speicherplatz'),
     @(0x8A150011, 'Failed',           $true,  $false, 'Hash-Fehler beim Download'),
     @(1602,       'Cancelled',        $false, $false, 'Installation abgebrochen'),
     @(0x8A15010C, 'Cancelled',        $false, $false, 'Installation abgebrochen'),
+    @(1603,       'Failed',           $true,  $false, 'Installer meldet Fehler 1603'),
+    @(0x8A150006, 'Failed',           $true,  $false, 'Installer ist gescheitert'),
+    @(0x8A150001, 'Failed',           $true,  $false, 'Interner Fehler von winget'),
+    @(0x8A150104, 'Failed',           $true,  $false, 'Eine Abhängigkeit fehlt'),
+    @(0x8A150110, 'Failed',           $true,  $false, 'Abhängigkeiten ließen sich nicht installieren'),
+    @(0x8A15002D, 'Failed',           $false, $false, 'Installer hat die Sicherheitsprüfung nicht bestanden'),
+    @(0x8A15003A, 'Failed',           $false, $false, 'Durch eine Richtlinie gesperrt'),
+    @(0x8A15010F, 'Failed',           $false, $false, 'Durch eine Richtlinie gesperrt'),
+    @(0x8A150046, 'Failed',           $false, $false, 'Quellvereinbarung nicht akzeptiert'),
+    @(0x8A150056, 'Failed',           $false, $false, 'Installer läuft nicht mit Administratorrechten'),
+    @(0x8A15006C, 'Failed',           $false, $false, 'Paket erlaubt kein "winget download"'),
+    @(0x8A150113, 'Failed',           $false, $false, 'Programm unterstützt dieses Windows nicht'),
     @(0x8A15010A, 'Failed',           $false, $true,  'Neustart vor Installation nötig')
   )) { $Script:ExitCodeTable[[int]$e[0]] = $e }
 
@@ -114,7 +143,11 @@ function Get-ExitCodeInfo {
   $code = [int]$ExitCode
   $e = $Script:ExitCodeTable[$code]
   if ($null -ne $e) { return New-ExitInfo -Result $e[1] -Retry $e[2] -Reboot $e[3] -Message $e[4] -ExitCode $code }
-  return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message ('Exit-Code {0} (0x{1})' -f $code, $code.ToString('X8')) -ExitCode $code
+  $hex = $code.ToString('X8')
+  $msg = 'Exit-Code {0} (0x{1})' -f $code, $hex
+  if ($hex -like '8019*') { $msg = 'Server meldet HTTP-Fehler {0}' -f ($code -band 0xFFFF) }
+  elseif ($hex -like 'C0*') { $msg = 'Installer ist abgestürzt (0x{0})' -f $hex }   # NTSTATUS, z. B. Zugriffsverletzung
+  return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message $msg -ExitCode $code
 }
 
 # ---------------------------------------------------------------- winget-Version
@@ -129,6 +162,14 @@ function Get-WingetVersion {
   $m = [regex]::Match([string]$r.Output, 'v?(\d+\.\d+(?:\.\d+){0,2})')
   if (-not $m.Success) { return $null }
   try { return [version]$m.Groups[1].Value } catch { return $null }
+}
+
+function Get-WingetSourceArgument {
+  <# '--source winget' bzw. '--source msstore' fuer Store-IDs. Ohne feste Quelle fragen "winget download" und "winget
+     install" alle Quellen ab und brechen ab, sobald EINE davon nicht antwortet (z. B. msstore: 0x80072EFD). #>
+  param([Parameter(Mandatory)][string]$PackageId)
+  if ($PackageId.Trim() -match $Script:StoreIdPattern) { return '--source msstore' }
+  return '--source winget'
 }
 
 function Test-WingetSupportsDownload {
@@ -157,7 +198,7 @@ function Test-YamlQuoteClosed {
 
 function ConvertFrom-WingetManifest {
   <# Liest ein winget-Manifest (.yaml) zeilenbasiert. Nur diese Schluessel: InstallerType, NestedInstallerType, Scope,
-     ElevationRequirement, Silent, SilentWithProgress, Custom, InstallerSuccessCodes ([int[]]).
+     ElevationRequirement, InstallerUrl, Silent, SilentWithProgress, Custom, InstallerSuccessCodes ([int[]]).
      Werte des (ersten) Installers ueberschreiben die Wurzel-Ebene. Unbekannte Struktur -> fehlende Schluessel. #>
   param([Parameter(Mandatory)][string]$Path)
   $levels = @{ root = @{}; inst = @{} }
@@ -167,7 +208,7 @@ function ConvertFrom-WingetManifest {
     $lines = [System.IO.File]::ReadAllLines($full, [System.Text.Encoding]::UTF8)
   } catch { return @{} }
 
-  $plainKeys  = @('InstallerType', 'NestedInstallerType', 'Scope', 'ElevationRequirement')
+  $plainKeys  = @('InstallerType', 'NestedInstallerType', 'Scope', 'ElevationRequirement', 'InstallerUrl')
   $switchKeys = @('Silent', 'SilentWithProgress', 'Custom')
   $stack = New-Object System.Collections.ArrayList   # offene Schluessel: @{ Indent; Key }
   $installerCount = 0
@@ -266,6 +307,8 @@ function Get-SilentInstallCommand {
   $type = ([string]$Manifest['InstallerType']).Trim().ToLowerInvariant()
   $silent = ([string]$Manifest['Silent']).Trim()
   $custom = ([string]$Manifest['Custom']).Trim()
+  # Roblox traegt seinen Installer als "portable" ein: "winget install" legt die Datei dann nur ab und meldet Erfolg
+  if ($type -eq 'portable' -and $silent -and [string]$Manifest['InstallerUrl'] -match '(install|setup)[^/]*\.exe$') { $type = 'exe' }
   $file = $InstallerPath
   $parts = @()
   switch ($type) {
@@ -339,17 +382,48 @@ function Set-MethodProgress {
   } catch { }
 }
 
-function New-LineProgressCallback {
-  # Scriptblock fuer Invoke-ProcessWithTimeout -OnOutputLine: Fortschritt aus der Zeile lesen und in den State schreiben.
+function Get-DeliveryProgress {
+  <# Stand eines Downloads laut Uebermittlungsoptimierung (damit laedt winget): @{ Done; Total } in Bytes zu einer dieser Adressen,
+     laufende vor fertigen Downloads; sonst $null. Nur lesend, wirft nie. #>
+  param([string[]]$Url)
+  $found = $null
+  try {
+    foreach ($d in @(Get-DeliveryOptimizationStatus -ErrorAction Stop -WarningAction SilentlyContinue 3>$null)) {
+      if ($Url -notcontains [string]$d.SourceURL -or [long]$d.FileSize -le 0) { continue }
+      $found = @{ Done = [long]$d.TotalBytesDownloaded; Total = [long]$d.FileSize }
+      if ($found.Done -lt $found.Total) { break }
+    }
+  } catch { }
+  return $found
+}
+
+function New-WingetProgressCallback {
+  <# Callbacks fuer Invoke-ProcessWithTimeout, waehrend winget laedt: @{ OnLine; OnTick }. In eine umgeleitete Ausgabe schreibt
+     winget den Fortschritt nicht (aeltere Versionen erst am Ende), die Download-Adresse aber sofort; den Stand dazu kennt die
+     Uebermittlungsoptimierung von Windows. OnTick liefert $true, wenn seit dem letzten Mal Daten dazugekommen sind. #>
   param($State, [string]$Key)
-  if ($null -eq $State) { return $null }
+  $seen = @{ Urls = [string[]]@(); Done = 0L }
   $parser = ${function:Get-ProgressFromLine}
   $setter = ${function:Set-MethodProgress}
-  return {
-    param($line)
-    $p = & $parser $line
-    if ($null -ne $p) { & $setter -State $State -Key $Key -Percent $p }
-  }.GetNewClosure()
+  $reader = ${function:Get-DeliveryProgress}
+  return @{
+    OnLine = {
+      param($line)
+      $m = [regex]::Match([string]$line, 'https?://\S+')
+      if ($m.Success) { $seen.Urls += $m.Value; return }
+      $p = & $parser $line
+      if ($null -ne $p) { & $setter -State $State -Key $Key -Percent $p }
+    }.GetNewClosure()
+    OnTick = {
+      if ($seen.Urls.Count -eq 0) { return $false }
+      $d = & $reader -Url $seen.Urls
+      if ($null -eq $d) { return $false }
+      & $setter -State $State -Key $Key -Percent ([int][Math]::Floor($d.Done * 100 / $d.Total))
+      $more = $d.Done -gt $seen.Done
+      $seen.Done = $d.Done
+      return $more
+    }.GetNewClosure()
+  }
 }
 
 function New-PercentProgressCallback {
@@ -465,6 +539,7 @@ function Invoke-FileDownload {
     while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
       $dst.Write($buf, 0, $n)
       $done += $n
+      if (Invoke-MainTick) { $reason = 'Abgebrochen'; throw $reason }
       if ($total -gt 0 -and $OnProgress) {
         $pct = [int][Math]::Floor($done * 100 / $total)
         if ($pct -ne $last) { $last = $pct; try { & $OnProgress $pct } catch { } }
@@ -477,7 +552,9 @@ function Invoke-FileDownload {
     [System.IO.File]::Move($part, $Destination)
     $ok = $true
   } catch {
-    if (-not $reason) { $reason = 'Download fehlgeschlagen: ' + $_.Exception.Message }
+    $e = $_.Exception
+    while ($e -is [System.Management.Automation.MethodInvocationException] -and $null -ne $e.InnerException) { $e = $e.InnerException }
+    if (-not $reason) { $reason = 'Download fehlgeschlagen: ' + $e.Message }
   } finally {
     if ($null -ne $dst) { try { $dst.Dispose() } catch { } }
     if ($null -ne $src) { try { $src.Dispose() } catch { } }
@@ -670,6 +747,28 @@ function Resolve-WingetIdByName {
   return $null
 }
 
+function Get-WingetPackageInfo {
+  <# Welchen Installer wuerde winget nehmen? Nur lesend ("winget show"), unabhaengig von der Sprache der Ausgabe.
+     Rueckgabe: @{ ExitCode (-1: keine Antwort); Applicable (passender Installer vorhanden); Type (z. B. 'inno', 'nullsoft (zip)');
+     HasDependencies }. Wirft nie. #>
+  param([Parameter(Mandatory)][string]$WingetPath, [Parameter(Mandatory)][string]$PackageId, [ValidateSet('', 'machine', 'user')][string]$Scope = '')
+  $info = @{ ExitCode = -1; Applicable = $false; Type = ''; HasDependencies = $false }
+  $scopeArg = $(if ($Scope) { ' --scope ' + $Scope } else { '' })
+  $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments ('show --id {0} --exact {1}{2} --accept-source-agreements --disable-interactivity' -f $PackageId, (Get-WingetSourceArgument -PackageId $PackageId), $scopeArg) -TimeoutSec 120
+  if ($null -eq $r -or $r.TimedOut) { return $info }
+  $out = [string]$r.Output
+  if ([int]$r.ExitCode -eq 0 -and -not $out.Trim()) { return $info }   # Exit-Code 0 ohne Ausgabe ist keine Antwort
+  $info.ExitCode = [int]$r.ExitCode
+  # Der Abschnitt zum Installer steht am Ende: Typ-Zeile, SHA256-Zeile, danach ggf. Abhaengigkeiten als Liste
+  $sha = [regex]::Match($out, '^\s+[^:\r\n]+:\s*[0-9a-fA-F]{64}\s*$', 'Multiline, RightToLeft')
+  if ($info.ExitCode -ne 0 -or -not $sha.Success) { return $info }
+  $info.Applicable = $true
+  $type = [regex]::Match($out.Substring(0, $sha.Index), '^\s+[^:\r\n]+:\s*((?:exe|msi|wix|inno|nullsoft|burn|msix|appx|portable|zip|pwa|font)(?: \(zip\))?)\s*$', 'Multiline, RightToLeft')
+  if ($type.Success) { $info.Type = $type.Groups[1].Value }
+  $info.HasDependencies = $out.Substring($sha.Index + $sha.Length) -match '(?m)^\s+- '
+  return $info
+}
+
 # ---------------------------------------------------------------- Download-Phase (Pool)
 
 function ConvertTo-SafeFileName {
@@ -689,12 +788,12 @@ function New-DownloadResult {
 }
 
 function New-InstallJob {
-  param([string]$Key, [string]$Method, [string]$Kind, [string]$FilePath, [string]$Arguments, $SuccessCodes, [bool]$AsLimitedUser, [string]$PackageId)
+  param([string]$Key, [string]$Method, [string]$Kind, [string]$FilePath, [string]$Arguments, $SuccessCodes, [bool]$AsLimitedUser, [string]$PackageId, [string]$Scope)
   $codes = $Script:DefaultSuccess
   if ($null -ne $SuccessCodes -and @($SuccessCodes).Count -gt 0) { $codes = [int[]]@($SuccessCodes) }
   return @{
     Key = $Key; Method = $Method; Kind = $Kind; FilePath = $FilePath; Arguments = $Arguments
-    SuccessCodes = $codes; AsLimitedUser = $AsLimitedUser; PackageId = $PackageId
+    SuccessCodes = $codes; AsLimitedUser = $AsLimitedUser; PackageId = $PackageId; Scope = $Scope
   }
 }
 
@@ -721,18 +820,39 @@ function Invoke-WingetMethodDownload {
   }
   if ($id -notmatch $Script:WingetIdPattern) { return New-DownloadResult -Ok $false -Reason ("Ungültige winget-ID '{0}'" -f $id) }
   $limited = (Test-NeedsLimitedUser -Program $Program -Manifest $null) -or ($Script:NonAdminPackages -contains $id)
-  $wingetInstall = New-InstallJob -Key $Key -Method 'winget' -Kind 'winget-install' -AsLimitedUser $limited -PackageId $id
+  # Das Script laeuft als Admin: den Installer "fuer alle Benutzer" nehmen, wenn es einen gibt. Ohne Vorgabe waehlt winget den
+  # fuer den einzelnen Benutzer; der liefe ohne Adminrechte, und Git oder IntelliJ oeffnen dann selbst eine Rechteabfrage.
+  $scope = ''; $selfLoading = $false
+  if (-not $limited) {
+    $pkg = Get-WingetPackageInfo -WingetPath $winget -PackageId $id -Scope 'machine'
+    if ($pkg.Applicable) { if ($pkg.Type -notmatch '^(msix|appx|portable)') { $scope = 'machine' } }
+    elseif ($pkg.ExitCode -eq 0) { $pkg = Get-WingetPackageInfo -WingetPath $winget -PackageId $id }
+    else {
+      # Keine brauchbare Antwort: trotzdem verlangen; gibt es keinen, lädt die Schleife unten ohne Vorgabe
+      Write-Log -Level Warn -Message ("winget show {0} ohne Ergebnis (Exit {1})" -f $id, $pkg.ExitCode)
+      $scope = 'machine'
+    }
+    # Zip-Pakete und Pakete mit Abhaengigkeiten richtet nur "winget install" ein, und das laedt selbst: nicht doppelt laden
+    $selfLoading = $pkg.Type -like '*(zip)' -or ($pkg.HasDependencies -and $scope)
+  }
+  $wingetInstall = New-InstallJob -Key $Key -Method 'winget' -Kind 'winget-install' -AsLimitedUser $limited -PackageId $id -Scope $scope
 
-  if (-not $Tools.WingetCanDownload) {
-    Write-Log -Message ("winget kann nicht laden (zu alt) - {0} wird per 'winget install' installiert" -f $id)
+  if (-not $Tools.WingetCanDownload -or $selfLoading) {
+    Write-Log -Message ("{0} wird per 'winget install' installiert ({1})" -f $id, $(if ($selfLoading) { 'Zip-Paket oder Abhängigkeiten' } else { 'winget zu alt zum Laden' }))
     Set-MethodProgress -State $State -Key $Key -Percent 100
     return New-DownloadResult -Ok $true -Job $wingetInstall
   }
 
   $dir = Initialize-MethodDir -WorkDir $WorkDir -Key $Key -Method 'winget'
-  $argLine = 'download --id {0} --exact -d "{1}" --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $id, $dir
-  Write-Log -Message ("winget {0}" -f $argLine)
-  $r = Invoke-ProcessWithTimeout -FilePath $winget -Arguments $argLine -TimeoutSec $TimeoutSec -OnOutputLine (New-LineProgressCallback -State $State -Key $Key)
+  $progress = New-WingetProgressCallback -State $State -Key $Key
+  while ($true) {
+    $argLine = 'download --id {0} --exact {1} -d "{2}" --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $id, (Get-WingetSourceArgument -PackageId $id), $dir
+    if ($scope) { $argLine += ' --scope ' + $scope }
+    Write-Log -Message ("winget {0}" -f $argLine)
+    $r = Invoke-ProcessWithTimeout -FilePath $winget -Arguments $argLine -TimeoutSec $TimeoutSec -OnOutputLine $progress.OnLine -OnTick $progress.OnTick
+    if (-not $scope -or $r.ExitCode -ne 0x8A150010) { break }
+    $scope = ''; $wingetInstall.Scope = ''   # doch kein Installer fuer alle Benutzer
+  }
   if ($r.TimedOut) { return New-DownloadResult -Ok $false -Reason 'Timeout beim Download (winget)' -Retry $true }
   if ($r.ExitCode -ne 0) {
     $info = Get-ExitCodeInfo -ExitCode $r.ExitCode
@@ -768,7 +888,9 @@ function Invoke-WingetMethodDownload {
     $wingetInstall.AsLimitedUser = $limited
     return New-DownloadResult -Ok $true -Job $wingetInstall
   }
-  $job = New-InstallJob -Key $Key -Method 'winget' -Kind 'local' -FilePath $cmd.FilePath -Arguments $cmd.Arguments -SuccessCodes $cmd.SuccessCodes -AsLimitedUser $limited -PackageId $id
+  # Ohne PackageId kein Rueckfall auf "winget install" - bei einem als "portable" getarnten Installer waere das ein falscher Erfolg
+  if ([string]$manifest['InstallerType'] -eq 'portable') { $id = '' }
+  $job = New-InstallJob -Key $Key -Method 'winget' -Kind 'local' -FilePath $cmd.FilePath -Arguments $cmd.Arguments -SuccessCodes $cmd.SuccessCodes -AsLimitedUser $limited -PackageId $id -Scope $scope
   return New-DownloadResult -Ok $true -Job $job
 }
 
@@ -802,6 +924,19 @@ function Get-FileNameFromUrl {
   return $name
 }
 
+function Get-FileTypeFromContent {
+  # '.exe', '.msi' oder '.zip' anhand der ersten Bytes, sonst ''
+  param([Parameter(Mandatory)][string]$Path)
+  $b = New-Object byte[] 4
+  $s = [System.IO.File]::OpenRead($Path)
+  try { [void]$s.Read($b, 0, 4) } finally { $s.Dispose() }
+  $hex = [BitConverter]::ToString($b)
+  if ($hex -like '4D-5A-*') { return '.exe' }
+  if ($hex -eq 'D0-CF-11-E0') { return '.msi' }
+  if ($hex -eq '50-4B-03-04') { return '.zip' }
+  return ''
+}
+
 function Invoke-DirectMethodDownload {
   param($Program, [string]$WorkDir, $State, [string]$Key, [int]$TimeoutSec)
   $src = Resolve-DirectSource -Program $Program
@@ -811,6 +946,15 @@ function Invoke-DirectMethodDownload {
   Write-Log -Message ("Direktdownload {0} -> {1}" -f $src.Url, $dest)
   $dl = Invoke-FileDownload -Url $src.Url -Destination $dest -TimeoutSec $TimeoutSec -OnProgress (New-PercentProgressCallback -State $State -Key $Key)
   if (-not $dl.Ok) { return New-DownloadResult -Ok $false -Reason $dl.Reason -Retry $true }
+  if ([System.IO.Path]::GetFileName($dest) -eq 'setup.exe') {
+    # Adressen wie ".../download/latest" verraten den Dateityp nicht - dann bestimmt ihn der Inhalt
+    $type = Get-FileTypeFromContent -Path $dest
+    if ($type -and $type -ne '.exe') {
+      $renamed = [System.IO.Path]::ChangeExtension($dest, $type)
+      Move-Item -LiteralPath $dest -Destination $renamed -Force
+      $dest = $renamed
+    }
+  }
   $trust = Test-DownloadTrust -Path $dest -Sha256 ([string]$Program.Sha256) -ExpectedSigner ([string]$src.ExpectedSigner)
   if (-not $trust.Ok) {
     Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
@@ -851,7 +995,7 @@ function Invoke-DirectMethodDownload {
 function Invoke-MethodDownload {
   <# Download-Phase einer Methode (laeuft im Pool). Rueckgabe: @{ Ok; Job; Reason; Retry }.
      Job = @{ Key; Method; Kind = 'local'|'winget-install'|'choco-install'; FilePath; Arguments; SuccessCodes;
-     AsLimitedUser; PackageId } fuer die Installations-Warteschlange. Fortschritt nach $State.Items[Key].Progress. #>
+     AsLimitedUser; PackageId; Scope } fuer die Installations-Warteschlange. Fortschritt nach $State.Items[Key].Progress. #>
   param(
     [Parameter(Mandatory)]$Program,
     [Parameter(Mandatory)][ValidateSet('winget', 'choco', 'direct')][string]$Method,
@@ -890,11 +1034,13 @@ function Get-ChocoExe {
 }
 
 function Invoke-InstallJob {
-  <# Fuehrt einen Job aus der Warteschlange aus. Rueckgabe wie Get-ExitCodeInfo. Timeout -> Failed, Retry, 'Timeout'. #>
+  <# Fuehrt einen Job aus der Warteschlange aus. Rueckgabe wie Get-ExitCodeInfo. Timeout -> Failed, Retry, 'Timeout'.
+     Mit -State: Ladefortschritt von "winget install" im Item (und keine Frist, solange dabei Daten kommen). #>
   param(
     [Parameter(Mandatory)][hashtable]$Job,
     [AllowNull()][hashtable]$Tools,
-    [int]$TimeoutSec = 1200
+    [int]$TimeoutSec = 1200,
+    $State
   )
   if ($null -eq $Tools) { $Tools = @{} }
   $kind = [string]$Job.Kind
@@ -908,8 +1054,8 @@ function Invoke-InstallJob {
       'winget-install' {
         $file = [string]$Tools.Winget
         if (-not $file) { return New-ExitInfo -Result 'Failed' -Retry $false -Reboot $false -Message 'winget ist nicht verfügbar' -ExitCode -1 }
-        $argLine = 'install --id {0} --exact --silent --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $Job.PackageId
-        if ($Job.AsLimitedUser) { $argLine += ' --scope user' }
+        $argLine = 'install --id {0} --exact {1} --silent --accept-source-agreements --accept-package-agreements --disable-interactivity' -f $Job.PackageId, (Get-WingetSourceArgument -PackageId ([string]$Job.PackageId))
+        if ($Job.AsLimitedUser) { $argLine += ' --scope user' } elseif ($Job.Scope) { $argLine += ' --scope ' + $Job.Scope }
       }
       'choco-install' {
         $file = Get-ChocoExe -Tools $Tools -Job $Job
@@ -920,10 +1066,22 @@ function Invoke-InstallJob {
     }
     if (-not $file) { return New-ExitInfo -Result 'Failed' -Retry $false -Reboot $false -Message 'Kein Installer angegeben' -ExitCode -1 }
 
+    $watch = @{}
+    if ($kind -eq 'winget-install') {
+      $progress = New-WingetProgressCallback -State $State -Key ([string]$Job.Key)
+      $watch = @{ OnOutputLine = $progress.OnLine; OnTick = $progress.OnTick }
+    }
     $asUser = [bool]$Job.AsLimitedUser
-    Write-Log -Message ("Installiere {0} ({1}{2}): {3} {4}" -f $Job.Key, $kind, $(if ($asUser) { ', als Benutzer' } else { '' }), $file, $argLine)
-    if ($asUser) { $r = Invoke-AsLimitedUser -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
-    else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+    for ($try = 1; $try -le 2; $try++) {
+      Write-Log -Message ("Installiere {0} ({1}{2}): {3} {4}" -f $Job.Key, $kind, $(if ($asUser) { ', als Benutzer' } else { '' }), $file, $argLine)
+      if ($asUser) { $r = Invoke-AsLimitedUser -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec }
+      else { $r = Invoke-ProcessWithTimeout -FilePath $file -Arguments $argLine -TimeoutSec $TimeoutSec @watch }
+      # "winget install" mit unpassendem Bereich bzw. unpassenden Rechten: einmal andersherum, bevor die Methode als gescheitert gilt
+      if ($kind -ne 'winget-install' -or $null -eq $r) { break }
+      if ($r.ExitCode -eq 0x8A150010 -and $argLine -match ' --scope \w+$') { $argLine = $argLine -replace ' --scope \w+$', '' }
+      elseif (-not $asUser -and $r.ExitCode -eq 0x8A150056) { $asUser = $true }
+      else { break }
+    }
 
     if ($null -eq $r -or ($null -eq $r.ExitCode -and -not $r.TimedOut)) {
       return New-ExitInfo -Result 'Failed' -Retry $true -Reboot $false -Message 'Kein Ergebnis vom Installer' -ExitCode -1

@@ -65,6 +65,22 @@ Describe 'Get-ProgramCoreName' {
     }
 }
 
+Describe 'Test-ProgramInstalled: nur ganze Wörter' {
+    $none = New-Object 'Collections.Generic.HashSet[string]'
+    $inv = [pscustomobject]@{ WingetIds = $none; ChocoIds = $none; ArpNames = @('SteamVR', 'Discordia 2', 'Python 3.12.4 (64-bit)', 'Notepad++ (64-bit x64)'); AppxNames = @('SpotifyAB.SpotifyMusic') }
+    It 'ein längeres Wort ist ein anderes Programm' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Steam'}) -Inventory $inv | Should BeNullOrEmpty
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Discord'}) -Inventory $inv | Should BeNullOrEmpty
+    }
+    It 'Version oder Zusatz dahinter ist dasselbe Programm' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Python 3.12'}) -Inventory $inv | Should Be 'registry'
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Notepad++'}) -Inventory $inv | Should Be 'registry'
+    }
+    It 'Paketnamen aus dem Store haben keine Wortgrenzen' {
+        Test-ProgramInstalled -Program ([pscustomobject]@{Name='Spotify'}) -Inventory $inv | Should Be 'appx'
+    }
+}
+
 Describe 'Test-ProgramInstalled: Kernname (Klammer/Kommentar im Namen)' {
     $inv = [pscustomobject]@{
         WingetIds = (New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
@@ -162,6 +178,45 @@ Describe 'Test-InstallerBusy' {
             Start-Sleep -Milliseconds 300
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Describe 'Get-InstallerProcessName: eigene Prozesse' {
+    It 'winget und Setup unterhalb des eigenen Prozesses zaehlen nicht (auch Enkel), fremde schon' {
+        Mock Get-CimInstance { @(
+            [pscustomobject]@{ ProcessId = 900010; ParentProcessId = $PID; Name = 'winget.exe' }
+            [pscustomobject]@{ ProcessId = 900011; ParentProcessId = 900010; Name = 'VendorSetup.exe' }
+            [pscustomobject]@{ ProcessId = 900012; ParentProcessId = 4; Name = 'choco.exe' }
+        ) }
+        @(Get-InstallerProcessName) -join ',' | Should Be 'choco'
+    }
+    It 'nur ein Schnappschuss: ein gerade erst gestartetes eigenes winget gilt nie als fremd' {
+        # Real passiert (GitHub-Lauf 51110108210): Elternliste gelesen, dann startete ein Pool-Worker winget -> 10 s Wartezeit
+        Mock Get-CimInstance { @([pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; Name = 'System' }) }
+        Mock Get-Process { @([pscustomobject]@{ Id = 900020; ProcessName = 'winget' }) }
+        @(Get-InstallerProcessName).Count | Should Be 0
+    }
+    It 'Prozessliste nicht lesbar -> nichts melden statt eigene Prozesse fuer fremde zu halten' {
+        Mock Get-CimInstance { throw 'WMI kaputt' }
+        Mock Get-Process { @([pscustomobject]@{ Id = 900020; ProcessName = 'winget' }) }
+        @(Get-InstallerProcessName).Count | Should Be 0
+    }
+}
+
+Describe 'Test-InstallerBusy -Ignore' {
+    It 'ueberspringt genannte Prozesse, meldet aber andere' {
+        Mock Get-InstallerProcessName { @('ResidentSetup', 'AndererInstaller') }
+        Test-InstallerBusy | Should Be 'ResidentSetup'
+        Test-InstallerBusy -Ignore @('residentsetup') | Should Be 'AndererInstaller'
+        Test-InstallerBusy -Ignore @('ResidentSetup', 'AndererInstaller') | Should BeNullOrEmpty
+    }
+    It 'gilt auch fuer den Windows-Installer-Mutex' {
+        Mock Get-InstallerProcessName { @() }
+        $m = New-Object Threading.Mutex($false, 'Global\_MSIExecute')
+        try {
+            Test-InstallerBusy | Should Be 'Windows Installer belegt'
+            Test-InstallerBusy -Ignore @('Windows Installer belegt') | Should BeNullOrEmpty
+        } finally { $m.Dispose() }
     }
 }
 

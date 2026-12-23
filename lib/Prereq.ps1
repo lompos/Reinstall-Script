@@ -11,6 +11,7 @@
 
 $script:PQ_MinBuild        = 17763   # Windows 10 1809 - frueher laeuft winget nicht
 $script:PQ_WindowsAppsDir  = ''      # wird bei Bedarf aus $env:LOCALAPPDATA berechnet
+$script:PQ_MinUtcTime      = [DateTime]'2026-12-01'   # frueher kann es nicht sein: darauf wird die Uhr nie gestellt
 
 # Laufzeiten, die in der Liste selbst erkannt werden (Praefix-/Teilmuster auf die winget-ID)
 $script:PQ_RuntimePatterns = @(
@@ -112,9 +113,14 @@ function Invoke-HttpProbe {
     $req.KeepAlive = $false
     $req.AllowAutoRedirect = (-not $NoRedirect)
     $task = $req.GetResponseAsync()
-    if (-not $task.Wait($TimeoutSec * 1000)) {
-      try { $req.Abort() } catch { }
-      return @{ Ok = $false; StatusCode = 0; Date = $null; Error = 'Timeout'; TlsError = $false }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $task.Wait(200)) {
+      $err = ''
+      if (Invoke-MainTick) { $err = 'Abgebrochen' } elseif ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $err = 'Timeout' }
+      if ($err) {
+        try { $req.Abort() } catch { }
+        return @{ Ok = $false; StatusCode = 0; Date = $null; Error = $err; TlsError = $false }
+      }
     }
     $resp = $task.Result
     return @{ Ok = $true; StatusCode = [int]$resp.StatusCode; Date = $resp.Headers['Date']; Error = ''; TlsError = $false }
@@ -218,18 +224,24 @@ function Test-FreeSpace {
 }
 
 function Test-InternetConnection {
-  param([int]$TimeoutSec = 10)
+  <# Ohne Internet bricht der ganze Lauf ab, deshalb mehrere Durchgaenge mit Pause: Kurz nach dem Anmelden ist das WLAN oft
+     noch nicht verbunden. #>
+  param([int]$TimeoutSec = 10, [int]$Rounds = 3, [int]$PauseSec = 5)
   $urls = @('https://www.google.com/generate_204', 'https://www.microsoft.com')
-  foreach ($u in $urls) {
-    $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
-    if ($r -and $r.Ok) {
-      $msg = 'Verbindung ok'
-      if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }
-      $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message $msg
-      Write-Log -Message ('Prereq Internet: {0} ({1}) {2}' -f $msg, $u, $r.Error)
-      return $item
+  for ($round = 1; $round -le $Rounds; $round++) {
+    if ($round -gt 1) { [void](Wait-MainTick -Seconds $PauseSec) }
+    foreach ($u in $urls) {
+      $r = Invoke-HttpProbe -Url $u -TimeoutSec $TimeoutSec
+      if ($r -and $r.Error -eq 'Abgebrochen') { return (New-PrereqItem -Name 'Internet' -Status 'Fehlgeschlagen' -Progress 100 -Message 'Abgebrochen') }
+      if ($r -and $r.Ok) {
+        $msg = 'Verbindung ok'
+        if ($r.TlsError) { $msg = 'Server erreichbar, aber TLS-Zertifikat nicht vertrauenswürdig (Uhrzeit wird geprüft)' }
+        $item = New-PrereqItem -Name 'Internet' -Status 'Erfolgreich' -Progress 100 -Message $msg
+        Write-Log -Message ('Prereq Internet: {0} ({1}) {2}' -f $msg, $u, $r.Error)
+        return $item
+      }
+      Write-Log -Message ('Prereq Internet: {0} nicht erreichbar ({1})' -f $u, $(if ($r) { $r.Error } else { '?' })) -Level Warn
     }
-    Write-Log -Message ('Prereq Internet: {0} nicht erreichbar ({1})' -f $u, $(if ($r) { $r.Error } else { '?' })) -Level Warn
   }
   $item = New-PrereqItem -Name 'Internet' -Status 'Fehlgeschlagen' -Critical $true -Progress 100 -Message 'Keine Internetverbindung – Netzwerkkabel/WLAN prüfen, dann erneut starten'
   Write-Log -Message 'Prereq Internet: keine Verbindung' -Level Error
@@ -247,9 +259,16 @@ function Enable-Tls12 {
   }
 }
 
+function Set-SystemUtcTime {
+  # Stellt die Windows-Uhr (braucht Administratorrechte). Eigene Funktion, damit Tests sie ersetzen koennen.
+  param([Parameter(Mandatory)][DateTime]$UtcTime)
+  Set-Date -Date $UtcTime.ToLocalTime() -ErrorAction Stop | Out-Null
+}
+
 function Sync-SystemTime {
   <# Vergleicht die lokale UTC-Zeit mit dem HTTP-Date-Header von www.microsoft.com. Abweichung > 5 min: w32time starten,
-     w32tm konfigurieren + resync, danach erneut vergleichen. Im DryRun nur melden. #>
+     w32tm konfigurieren + resync, danach erneut vergleichen. Bewirkt der Zeitdienst nichts (NTP gesperrt oder mehr als seine
+     Hoechstkorrektur von 15 h), wird die Uhr nach dem Webserver gestellt. Im DryRun nur melden. #>
   param([switch]$DryRun, [int]$ToleranceMin = 5, [int]$TimeoutSec = 10)
   $name = 'Systemzeit'
   $remote = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
@@ -273,14 +292,22 @@ function Sync-SystemTime {
   Write-Log -Message ('Prereq {0}: Abweichung {1:N1} min, synchronisiere' -f $name, $diff) -Level Warn
   try { Start-Service -Name 'w32time' -ErrorAction Stop } catch { Write-Log -Message ('w32time-Start: {0}' -f $_.Exception.Message) -Level Warn }
   $w32tm = Join-Path $env:windir 'System32\w32tm.exe'
-  $r1 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/config /manualpeerlist:time.windows.com /syncfromflags:manual /update' -TimeoutSec 30
-  Write-Log -Message ('w32tm /config: Exit {0} {1}' -f $r1.ExitCode, ([string]$r1.Output).Trim())
+  $r1 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/config /manualpeerlist:time.windows.com,0x9 /syncfromflags:manual /update' -TimeoutSec 30
+  Write-Log -Message ('w32tm /config: Exit {0} {1}' -f $r1.ExitCode, (Format-ToolOutput $r1.Output))
   $r2 = Invoke-ProcessWithTimeout -FilePath $w32tm -Arguments '/resync /force' -TimeoutSec 60
-  Write-Log -Message ('w32tm /resync: Exit {0} {1}' -f $r2.ExitCode, ([string]$r2.Output).Trim())
+  Write-Log -Message ('w32tm /resync: Exit {0} {1}' -f $r2.ExitCode, (Format-ToolOutput $r2.Output))
 
   $remote2 = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
   if ($null -ne $remote2) {
     $diff2 = [math]::Abs(($remote2 - [DateTime]::UtcNow).TotalMinutes)
+    if ($diff2 -gt $ToleranceMin -and $remote2 -ge $script:PQ_MinUtcTime) {
+      try {
+        Set-SystemUtcTime -UtcTime $remote2
+        Write-Log -Message ('Prereq {0}: Zeitdienst ohne Wirkung, Uhr gestellt auf {1:yyyy-MM-dd HH:mm:ss} UTC' -f $name, $remote2)
+        $remote3 = Get-RemoteUtcTime -TimeoutSec $TimeoutSec
+        if ($null -ne $remote3) { $diff2 = [math]::Abs(($remote3 - [DateTime]::UtcNow).TotalMinutes) }
+      } catch { Write-Log -Message ('Prereq {0}: Uhr nicht gestellt: {1}' -f $name, $_.Exception.Message) -Level Warn }
+    }
     if ($diff2 -le $ToleranceMin) {
       $item = New-PrereqItem -Name $name -Status 'Erfolgreich' -Progress 100 -Message ('Zeit synchronisiert (Abweichung war {0:N0} min)' -f $diff)
       Write-Log -Message ('Prereq {0}: {1}' -f $name, $item.Message)
@@ -366,6 +393,16 @@ function Find-WorkingWinget {
   return $null
 }
 
+function Register-WingetPackage {
+  <# Weg 0: Auf frischem Windows liegt der App Installer (winget) meist schon auf dem PC, ist fuer den gerade erst
+     angemeldeten Benutzer aber noch nicht registriert (das macht sonst der Store nebenbei, oft Minuten spaeter).
+     Offizieller Microsoft-Befehl dafuer, laedt nichts. Rueckgabe: [bool] (Exit 0). #>
+  Write-Log -Message 'winget: Weg 0 - vorhandenen App Installer für diesen Benutzer registrieren'
+  $r = Invoke-PowerShellScript -Script 'Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -TimeoutSec 180
+  Write-Log -Message ('winget Weg 0: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
+  return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
+}
+
 function Install-WingetViaModule {
   <# Weg 1: NuGet-Provider + Modul Microsoft.WinGet.Client + Repair-WinGetPackageManager -AllUsers -Latest. Rueckgabe: [bool] (Exit 0). #>
   $script = @'
@@ -380,45 +417,106 @@ Repair-WinGetPackageManager -AllUsers -Latest
 '@
   Write-Log -Message 'winget: Weg 1 - Modul Microsoft.WinGet.Client + Repair-WinGetPackageManager'
   $r = Invoke-PowerShellScript -Script $script -TimeoutSec 900
-  Write-Log -Message ('winget Weg 1: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
+  Write-Log -Message ('winget Weg 1: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
   return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
 }
 
+function Get-WingetLicenseUrl {
+  <# Adresse der Lizenzdatei (*_License1.xml) der neuesten winget-Veroeffentlichung; ihr Name wechselt mit jeder Version.
+     $null, wenn nicht ermittelbar. #>
+  try {
+    $rel = (Get-WebText -Url 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -TimeoutSec 30) | ConvertFrom-Json
+    $asset = @($rel.assets | Where-Object { $_.name -like '*License1.xml' }) | Select-Object -First 1
+    if ($asset -and [string]$asset.browser_download_url -match '^https://github\.com/microsoft/winget-cli/') { return [string]$asset.browser_download_url }
+  } catch { Write-Log -Message ('winget-Lizenzdatei nicht ermittelbar: {0}' -f $_.Exception.Message) -Level Warn }
+  return $null
+}
+
 function Install-WingetViaAppx {
-  <# Weg 2: VCLibs, UI.Xaml 2.8 und App Installer laden und per Add-AppxPackage einspielen. Rueckgabe: [bool] (App Installer ok). #>
+  <# Weg 2: App Installer und alle Abhaengigkeiten aus derselben winget-Veroeffentlichung laden (die Abhaengigkeiten
+     wechseln mit der Version, deshalb keine festen Einzeladressen) und zusammen einspielen: fuer den Benutzer
+     (Add-AppxPackage) und fuer alle Benutzer samt Lizenz (Add-AppxProvisionedPackage). Rueckgabe: [bool] #>
   $arch = (Get-SystemArchitecture).ToLowerInvariant()
   if ($arch -ne 'x64' -and $arch -ne 'arm64' -and $arch -ne 'x86') {
     Write-Log -Message ('winget Weg 2: Architektur {0} nicht unterstützt' -f $arch) -Level Warn
     return $false
   }
+  $base = 'https://github.com/microsoft/winget-cli/releases/latest/download/'
   $dir = Join-Path (Join-Path $env:TEMP 'ReinstallScript') ('prereq-' + [guid]::NewGuid().ToString('N'))
-  $steps = @(
-    @{ Name = 'VCLibs';    Url = ('https://aka.ms/Microsoft.VCLibs.{0}.14.00.Desktop.appx' -f $arch); File = 'VCLibs.appx';    Required = $false },
-    @{ Name = 'UI.Xaml';   Url = ('https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.{0}.appx' -f $arch); File = 'UIXaml.appx'; Required = $false },
-    @{ Name = 'AppInstaller'; Url = 'https://aka.ms/getwinget'; File = 'AppInstaller.msixbundle'; Required = $true }
-  )
-  $ok = $false
   try {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    Write-Log -Message 'winget: Weg 2 - Add-AppxPackage (VCLibs, UI.Xaml, App Installer)'
-    foreach ($s in $steps) {
-      $dest = Join-Path $dir $s.File
-      $d = Invoke-FileDownload -Url $s.Url -Destination $dest -TimeoutSec 300
-      if (-not $d -or -not $d.Ok) {
-        Write-Log -Message ('winget Weg 2: Download {0} fehlgeschlagen: {1}' -f $s.Name, $(if ($d) { $d.Reason } else { '?' })) -Level Warn
-        if ($s.Required) { return $false }
-        continue
-      }
-      $r = Invoke-PowerShellScript -Script ('Add-AppxPackage -Path ''{0}'' -ErrorAction Stop' -f $dest.Replace("'", "''")) -TimeoutSec 300
-      Write-Log -Message ('winget Weg 2: {0} Exit {1}, Timeout {2}: {3}' -f $s.Name, $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
-      if ($s.Required) { $ok = ((-not $r.TimedOut) -and $r.ExitCode -eq 0) }
+    Write-Log -Message 'winget: Weg 2 - App Installer und Abhängigkeiten von github.com/microsoft/winget-cli'
+    $bundle = Join-Path $dir 'AppInstaller.msixbundle'
+    $d = Invoke-FileDownload -Url ($base + 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle') -Destination $bundle -TimeoutSec 1800
+    if (-not $d -or -not $d.Ok) {
+      Write-Log -Message ('winget Weg 2: Download App Installer fehlgeschlagen: {0}' -f $(if ($d) { $d.Reason } else { '?' })) -Level Warn
+      return $false
     }
+
+    # Abhaengigkeiten und Lizenz: fehlen sie, wird es trotzdem versucht (vielleicht sind sie schon auf dem PC)
+    $deps = @()
+    $zip = Join-Path $dir 'Dependencies.zip'
+    $d = Invoke-FileDownload -Url ($base + 'DesktopAppInstaller_Dependencies.zip') -Destination $zip -TimeoutSec 1800
+    if ($d -and $d.Ok) {
+      try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $depDir = Join-Path $dir 'dep'
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $depDir)
+        $deps = @(Get-ChildItem -LiteralPath (Join-Path $depDir $arch) -Filter '*.appx' -File -ErrorAction Stop | ForEach-Object { $_.FullName })
+      } catch { Write-Log -Message ('winget Weg 2: Abhängigkeiten nicht entpackbar: {0}' -f $_.Exception.Message) -Level Warn }
+    } else { Write-Log -Message ('winget Weg 2: Download Abhängigkeiten fehlgeschlagen: {0}' -f $(if ($d) { $d.Reason } else { '?' })) -Level Warn }
+    $license = ''
+    $url = Get-WingetLicenseUrl
+    if ($url) {
+      $d = Invoke-FileDownload -Url $url -Destination (Join-Path $dir 'License1.xml') -TimeoutSec 120
+      if ($d -and $d.Ok) { $license = Join-Path $dir 'License1.xml' }
+    }
+
+    $q = { param($t) "'" + ([string]$t).Replace("'", "''") + "'" }
+    $script = @(
+      ('$pkg = ' + (& $q $bundle))
+      ('$deps = @(' + ((@($deps) | ForEach-Object { & $q $_ }) -join ', ') + ')')
+      ('$license = ' + (& $q $license))
+      '$user = @{ Path = $pkg }; $all = @{ Online = $true; PackagePath = $pkg }'
+      'if ($deps.Count -gt 0) { $user.DependencyPath = $deps; $all.DependencyPackagePath = $deps }'
+      'if ($license) { $all.LicensePath = $license } else { $all.SkipLicense = $true }'
+      '$ok = $false'
+      'try { Add-AppxPackage @user -ErrorAction Stop; $ok = $true; "Benutzer: ok" } catch { "Benutzer: " + $_.Exception.Message }'
+      'try { Add-AppxProvisionedPackage @all -ErrorAction Stop | Out-Null; $ok = $true; "Alle Benutzer: ok" } catch { "Alle Benutzer: " + $_.Exception.Message }'
+      'if (-not $ok) { exit 1 }'
+    ) -join "`r`n"
+    $r = Invoke-PowerShellScript -Script $script -TimeoutSec 900
+    Write-Log -Message ('winget Weg 2: {0} Abhängigkeiten, Lizenz {1}: Exit {2}, Timeout {3}: {4}' -f $deps.Count, [bool]$license, $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
+    return ((-not $r.TimedOut) -and $r.ExitCode -eq 0)
   } catch {
     Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn
+    return $false
   } finally {
     try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
   }
-  return $ok
+}
+
+function Test-WingetSource {
+  <# Liefert die winget-Quelle wirklich Paketdaten? 'source update' meldet auch dann Exit 0, wenn nichts geladen wurde,
+     deshalb zaehlt nur eine echte Abfrage. "Kein Paket gefunden" heisst: die Daten sind da. Rueckgabe: @{ Ok; Detail } #>
+  param([Parameter(Mandatory)][string]$WingetPath)
+  $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments 'show --id Microsoft.AppInstaller --exact --source winget --accept-source-agreements --disable-interactivity' -TimeoutSec 120
+  if ($r.TimedOut) { return @{ Ok = $false; Detail = 'Zeitüberschreitung' } }
+  if ($r.ExitCode -eq 0) { return @{ Ok = $true; Detail = '' } }
+  $info = Get-ExitCodeInfo -ExitCode $r.ExitCode
+  return @{ Ok = ($info.Result -eq 'NotFound'); Detail = $info.Message }
+}
+
+function Update-WingetSource {
+  <# Quellen aktualisieren. Rueckgabe: Zusatz fuer die Meldung ('' = ohne Auffaelligkeit).
+     'source update' kennt --accept-source-agreements nicht (winget 1.30: Exit -1978335230); die Quellvereinbarungen werden
+     bei show/list/download/install akzeptiert. #>
+  param([Parameter(Mandatory)][string]$WingetPath)
+  $r = Invoke-ProcessWithTimeout -FilePath $WingetPath -Arguments 'source update --disable-interactivity' -TimeoutSec 120
+  Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
+  if ($r.TimedOut) { return ' (Quellen-Update: Zeitüberschreitung)' }
+  if ($r.ExitCode -ne 0) { return (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
+  return ''
 }
 
 function Initialize-Winget {
@@ -468,18 +566,18 @@ function Initialize-WingetCore {
     if ($found) { Write-Log -Message ('winget {0} ist älter als 1.8 - versuche Aktualisierung' -f $found.Version) -Level Warn }
     else { Write-Log -Message 'winget nicht gefunden - richte es ein' -Level Warn }
 
-    # Weg 1 (Modul). Exit 0 heisst nicht, dass winget nutzbar ist -> immer nachpruefen.
-    try { [void](Install-WingetViaModule) } catch { Write-Log -Message ('winget Weg 1: {0}' -f $_.Exception.Message) -Level Warn }
-    Add-WindowsAppsToPath
-    $after = Find-WorkingWinget
-    $good = $false
-    if ($after) { $good = [bool](Test-WingetSupportsDownload -Version $after.Version) }
-    if (-not $good) {
-      Write-Log -Message 'winget nach Weg 1 nicht nutzbar bzw. weiter zu alt - versuche Weg 2 (Appx)' -Level Warn
-      try { [void](Install-WingetViaAppx) } catch { Write-Log -Message ('winget Weg 2: {0}' -f $_.Exception.Message) -Level Warn }
+    # Weg 0 (registrieren, nur wenn gar keines da ist), Weg 1 (Modul), Weg 2 (App Installer direkt). Exit 0 heisst
+    # nicht, dass winget nutzbar ist -> nach jedem Weg nachpruefen und beim ersten Erfolg aufhoeren.
+    $ways = @('Install-WingetViaModule', 'Install-WingetViaAppx')
+    if (-not $found) { $ways = @('Register-WingetPackage') + $ways }
+    $after = $null
+    foreach ($way in $ways) {
+      try { [void](& $way) } catch { Write-Log -Message ('{0}: {1}' -f $way, $_.Exception.Message) -Level Warn }
       Add-WindowsAppsToPath
-      $after2 = Find-WorkingWinget
-      if ($after2) { $after = $after2 }
+      $now = Find-WorkingWinget
+      if ($now) { $after = $now }
+      if ($now -and (Test-WingetSupportsDownload -Version $now.Version)) { break }
+      Write-Log -Message ('winget nach {0} nicht nutzbar bzw. weiter zu alt' -f $way) -Level Warn
     }
     if ($after -and (-not $found -or $after.Version -ge $found.Version)) { $found = $after }
     if ($found) {
@@ -500,12 +598,20 @@ function Initialize-WingetCore {
   if ($DryRun) {
     $suffix = ' gefunden'
   } else {
-    # 'source update' kennt --accept-source-agreements nicht (winget 1.30: Exit -1978335230); die Quellvereinbarungen
-    # werden bei list/download/install akzeptiert.
-    $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source update --disable-interactivity' -TimeoutSec 120
-    Write-Log -Message ('winget source update: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim())
-    if ($r.TimedOut) { $suffix = ' (Quellen-Update: Zeitüberschreitung)' }
-    elseif ($r.ExitCode -ne 0) { $suffix = (' (Quellen-Update: Exit {0})' -f $r.ExitCode) }
+    $suffix = Update-WingetSource -WingetPath $result.Path
+    $src = Test-WingetSource -WingetPath $result.Path
+    if (-not $src.Ok) {
+      # alle Quellen auf Standard zuruecksetzen. Nie mit --name winget: danach fehlt die Quelle ganz.
+      Write-Log -Message ('winget-Paketquelle liefert keine Daten ({0}) - setze die Quellen zurück' -f $src.Detail) -Level Warn
+      $r = Invoke-ProcessWithTimeout -FilePath $result.Path -Arguments 'source reset --force --disable-interactivity' -TimeoutSec 120
+      Write-Log -Message ('winget source reset: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output))
+      $suffix = Update-WingetSource -WingetPath $result.Path
+      $src = Test-WingetSource -WingetPath $result.Path
+    }
+    if (-not $src.Ok) {
+      $suffix = ''
+      $result.Item = New-PrereqItem -Name $name -Status 'Manuell nötig' -Progress 100 -Message ('Warnung: winget {0} läuft, aber seine Paketquelle antwortet nicht ({1}) – wird je Programm erneut versucht, sonst Choco/Direkt' -f $result.Version, $src.Detail)
+    }
   }
   if ($null -eq $result.Item) {
     $msg = ('winget {0}' -f $result.Version) + $suffix
@@ -546,7 +652,7 @@ Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://com
 '@
   $r = $null
   try { $r = Invoke-PowerShellScript -Script $script -TimeoutSec 600 } catch { Write-Log -Message ('Chocolatey-Installation: {0}' -f $_.Exception.Message) -Level Warn }
-  if ($r) { Write-Log -Message ('Chocolatey-Installation: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, ([string]$r.Output).Trim()) }
+  if ($r) { Write-Log -Message ('Chocolatey-Installation: Exit {0}, Timeout {1}: {2}' -f $r.ExitCode, $r.TimedOut, (Format-ToolOutput $r.Output)) }
   if (Test-Path -LiteralPath $exe) {
     $result.Path = $exe
     $env:ChocolateyInstall = Join-Path $env:ProgramData 'chocolatey'

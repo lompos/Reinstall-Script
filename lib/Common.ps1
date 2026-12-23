@@ -45,17 +45,63 @@ function Write-Log {
   }
 }
 
+function Format-ToolOutput {
+  # Programmausgabe fuers Log: eine Zeile, ohne Leerzeilen und ohne die Zeichen, mit denen winget seinen Fortschritt malt.
+  # Fehler eines PowerShell-Unterprozesses kommen als XML (CLIXML): davon nur den Text.
+  param([AllowNull()][AllowEmptyString()][string]$Text)
+  $Text = [regex]::Replace($Text, '(?s)#< CLIXML\s*<Objs .*?</Objs>', {
+      param($m)
+      $parts = foreach ($s in [regex]::Matches($m.Value, '(?s)<S S="Error">(.*?)</S>')) { $s.Groups[1].Value }
+      [Net.WebUtility]::HtmlDecode($parts -join '').Replace('_x000D__x000A_', "`n")
+    })
+  return (@($Text -split '[\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '[\p{L}\p{N}]' -and $_ -notmatch '[\u2580-\u259F]' }) -join ' | ')
+}
+
 # ---------------------------------------------------------------- Prozess mit Timeout
+
+function Invoke-MainTick {
+  <# Lebenszeichen waehrend langer Schritte im Hauptthread (Voraussetzungen, Inventar): ruft hoechstens alle 200 ms
+     $Script:MainTick auf (setzt Install.ps1: Anzeige neu zeichnen, Strg+C pruefen). $true = abbrechen. In den Runspaces der
+     Engine ist nichts gesetzt -> $false. Wirft nie. #>
+  if ($null -eq $Script:MainTick) { return $false }
+  $now = [DateTime]::UtcNow
+  if ($null -ne $Script:MainTickLast -and [Math]::Abs(($now - $Script:MainTickLast).TotalMilliseconds) -lt 200) { return $false }
+  $Script:MainTickLast = $now
+  try { return [bool](& $Script:MainTick) } catch { return $false }
+}
+
+function Wait-MainTick {
+  # Pause im Hauptthread, waehrend der die Anzeige weiterlaeuft. $true = abbrechen (Strg+C).
+  param([int]$Seconds)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+    if (Invoke-MainTick) { return $true }
+    Start-Sleep -Milliseconds 100
+  }
+  return $false
+}
+
+function Set-ReaderThreadReserve {
+  <# Jedes laufende Programm belegt zwei Threads (Ausgabe und Fehlerausgabe lesen). Sofort bereit hält .NET nur so viele, wie der
+     PC Kerne hat, weitere kommen erst nach und nach. Auf PCs mit 2 oder 4 Kernen ginge während der Downloads sonst die
+     Ausgabe weiterer winget-Aufrufe verloren (leer trotz Exit-Code 0). Gilt für den ganzen Prozess. #>
+  $worker = 0; $io = 0
+  [Threading.ThreadPool]::GetMinThreads([ref]$worker, [ref]$io)
+  if ($worker -lt 64) { [void][Threading.ThreadPool]::SetMinThreads(64, $io) }
+}
+Set-ReaderThreadReserve
 
 function Invoke-ProcessWithTimeout {
   <# Startet einen Prozess, liest stdout+stderr zeilenweise (optional an -OnOutputLine) und beendet bei Timeout
-     den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout.
+     den ganzen Prozessbaum (taskkill /T /F). TimeoutSec <= 0 heisst: kein Timeout. -OnTick wird etwa jede Sekunde aufgerufen;
+     liefert es $true ("es geht voran"), beginnt die Frist von vorn. Abbruch im Hauptthread: siehe Invoke-MainTick.
      Rueckgabe: @{ ExitCode; TimedOut; Output }. Wirft nicht; ein nicht startbarer Prozess liefert ExitCode -1. #>
   param(
     [Parameter(Mandatory)][string]$FilePath,
     [string]$Arguments = '',
     [int]$TimeoutSec = 0,
-    [scriptblock]$OnOutputLine
+    [scriptblock]$OnOutputLine,
+    [scriptblock]$OnTick
   )
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $FilePath
@@ -82,7 +128,7 @@ function Invoke-ProcessWithTimeout {
   $deadline = $null
   if ($TimeoutSec -gt 0) { $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec) }
   $timedOut = $false
-  $lastProgress = [DateTime]::UtcNow
+  $lastProgress = $lastTick = $lastPass = [DateTime]::UtcNow
   $exitSeen = $null
   $drainCapSec = 5   # hoechstens so lange nach Prozessende noch auf Ausgabe warten
 
@@ -108,16 +154,26 @@ function Invoke-ProcessWithTimeout {
       # Prozess fertig: Rest der Ausgabe bis EOF abholen. Die Wartezeit beginnt erst ab dem beobachteten Ende
       # ($exitSeen), nicht ab der letzten Ausgabezeile. Haelt ein Enkelprozess die Pipe offen, geben wir nach
       # 1 s Ruhe (seit Ende bzw. letzter Zeile) auf, spaetestens aber nach $drainCapSec Sekunden seit Ende.
-      if ($null -eq $exitSeen) { $exitSeen = $now }
+      # Stand der ganze PC zwischendurch still (überlastet), zählt das nicht: auch die Leser standen still.
+      if ($null -eq $exitSeen -or ($now - $lastPass).TotalSeconds -gt 0.5) { $exitSeen = $now }
       $quietSince = if ($lastProgress -gt $exitSeen) { $lastProgress } else { $exitSeen }
       if ($bothDone -or (($now - $quietSince).TotalSeconds -gt 1) -or (($now - $exitSeen).TotalSeconds -gt $drainCapSec)) { break }
       if ($null -ne $deadline -and $now -gt $deadline) { break }   # Timeout gilt auch nach dem Prozessende
-    } elseif ($null -ne $deadline -and $now -gt $deadline) {
-      $timedOut = $true
-      try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
-      try { if (-not $p.HasExited) { $p.Kill() } } catch { }
-      break
+    } else {
+      if ($OnTick -and ($now - $lastTick).TotalSeconds -ge 1) {
+        $lastTick = $now
+        $alive = $false
+        try { $alive = [bool](& $OnTick) } catch { }
+        if ($alive -and $null -ne $deadline) { $deadline = $now.AddSeconds($TimeoutSec) }
+      }
+      $timedOut = ($null -ne $deadline -and $now -gt $deadline)
+      if ($timedOut -or (Invoke-MainTick)) {
+        try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+        try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+        break
+      }
     }
+    $lastPass = $now
     if (-not $progress) { Start-Sleep -Milliseconds 25 }
   }
 
@@ -134,7 +190,8 @@ function Invoke-ProcessWithTimeout {
 
 function New-LimitedUserWrapperScript {
   <# Baut den Text des kleinen Wrapper-Skripts, das die geplante Aufgabe ausfuehrt: startet das Programm, wartet und
-     schreibt den Exit-Code in -ExitCodeFile. Eigene Funktion, damit sie ohne Systemzustand testbar ist. #>
+     schreibt den Exit-Code in -ExitCodeFile. Eigene Funktion, damit sie ohne Systemzustand testbar ist.
+     Kein Start-Process -Wait: das wartet auch auf das Programm, das der Installer am Ende startet (Discord, Riot Client). #>
   param(
     [Parameter(Mandatory)][string]$FilePath,
     [string]$Arguments = '',
@@ -144,13 +201,39 @@ function New-LimitedUserWrapperScript {
   $lines = @(
     "`$code = -1",
     'try {',
-    ("  `$sp = @{{ FilePath = {0}; Wait = `$true; PassThru = `$true }}" -f (& $q $FilePath)),
+    ("  `$sp = @{{ FilePath = {0}; PassThru = `$true }}" -f (& $q $FilePath)),
     $(if ($Arguments) { ("  `$sp.ArgumentList = {0}" -f (& $q $Arguments)) } else { '' }),
-    '  $code = (Start-Process @sp).ExitCode',
+    # winget teilt sich die versteckte Konsole des Wrappers. In einem eigenen Fenster hielte ein Klick (Markieren) es an.
+    # Nicht fuer Installer: Ohne neues Fenster koennen sie keine Rechteabfrage ausloesen.
+    $(if ((Split-Path -Leaf $FilePath) -ieq 'winget.exe') { '  $sp.NoNewWindow = $true' } else { '' }),
+    '  $p = Start-Process @sp',
+    '  $null = $p.Handle   # sonst fehlt spaeter der Exit-Code',
+    '  $p.WaitForExit()',
+    '  $code = $p.ExitCode',
     '} catch { $code = -1 }',
     ("[System.IO.File]::WriteAllText({0}, [string]`$code)" -f (& $q $ExitCodeFile))
   )
   return ($lines -join "`r`n") + "`r`n"
+}
+
+function Get-InteractiveUserName {
+  # Der am PC angemeldete Benutzer. Bei Fernzugriff (RDP) nennt Windows ihn hier nicht - dann der eigene.
+  $user = $null
+  try { $user = [string](Get-CimInstance Win32_ComputerSystem).UserName } catch { }
+  if ([string]::IsNullOrEmpty($user)) { $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
+  return $user
+}
+
+function Stop-LimitedUserProcess {
+  <# Beendet, was die geplante Aufgabe von Invoke-AsLimitedUser gestartet hat: Wrapper, winget, Installer. Immer VOR
+     Stop-ScheduledTask/Unregister-ScheduledTask: Auf Windows 11 (winget 1.30) beendet das nur den Wrapper, danach sind
+     seine Kinder verwaist und nicht mehr zu finden - und ein uebriges winget laesst jedes weitere "winget install" warten. Wirft nie. #>
+  param([Parameter(Mandatory)][string]$TaskName)
+  try {
+    $id = $TaskName -replace '^ReinstallScript-', ''
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*\limited-$id\run.ps1*" } |
+      ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+  } catch { }
 }
 
 function Invoke-AsLimitedUser {
@@ -162,12 +245,7 @@ function Invoke-AsLimitedUser {
     [string]$Arguments = '',
     [int]$TimeoutSec = 600
   )
-  $user = $null
-  try { $user = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
-  if ([string]::IsNullOrEmpty($user)) {
-    return @{ ExitCode = -1; TimedOut = $false; Error = 'Kein angemeldeter Benutzer gefunden' }
-  }
-
+  $user = Get-InteractiveUserName
   $id = [guid]::NewGuid().ToString('N')
   $dir = Join-Path (Join-Path $env:TEMP 'ReinstallScript') ('limited-' + $id)
   $wrapper = Join-Path $dir 'run.ps1'
@@ -184,7 +262,8 @@ function Invoke-AsLimitedUser {
 
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $wrapper)
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
+    # Priority 5 = normal. Vorgabe ist 7 (niedrig): Auf ausgelasteten PCs kaeme der Installer dann kaum dran
+    $settings = New-ScheduledTaskSettingsSet -Priority 5 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
     $registered = $true
     Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -199,16 +278,7 @@ function Invoke-AsLimitedUser {
         if ($txt -and [int]::TryParse($txt, [ref]$n)) { $result = @{ ExitCode = $n; TimedOut = $false }; break }
       }
       $now = [DateTime]::UtcNow
-      if ($now -gt $deadline) {
-        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
-        # Prozessbaum des Wrappers sicherheitshalber ebenfalls beenden
-        try {
-          Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*$id*" } |
-            ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
-        } catch { }
-        $result = @{ ExitCode = -1; TimedOut = $true }
-        break
-      }
+      if ($now -gt $deadline) { $result = @{ ExitCode = -1; TimedOut = $true }; break }   # beendet wird im finally
       # Aufgabe laeuft nicht mehr, aber es gibt keinen Exit-Code -> Wrapper ist gestorben
       $state = $null
       try { $state = (Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State } catch { }
@@ -223,7 +293,14 @@ function Invoke-AsLimitedUser {
   } catch {
     $result = @{ ExitCode = -1; TimedOut = $false; Error = $_.Exception.Message }
   } finally {
-    if ($registered) { try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { } }
+    if ($registered) {
+      # Zeitlimit oder Strg+C (dann gibt es noch kein Ergebnis): nichts darf weiterlaufen
+      if ($null -eq $result -or $result.TimedOut) {
+        Stop-LimitedUserProcess -TaskName $taskName
+        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
+      }
+      try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+    }
     try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
   }
   return $result

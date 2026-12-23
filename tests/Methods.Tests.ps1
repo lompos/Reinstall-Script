@@ -110,6 +110,30 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
       $r = Get-ExitCodeInfo $c; $r.Result | Should Be 'NoNetwork'; $r.Retry | Should Be $true
     }
   }
+  It 'Quelle oder Server nicht erreichbar: NoNetwork mit Retry und verstaendlicher Meldung (kein nackter Code)' {
+    # 0x8A15000F Daten fehlen, 0x8A150012 Quelle fehlt, 0x8A150045/0x8A15004B nicht zu oeffnen, 0x8A15005E Zertifikat, WinINet 0x80072E..
+    foreach ($c in @(0x8A15000F, 0x8A150012, 0x8A150045, 0x8A15004B, 0x8A15005E, 0x8A15002E, 0x8A150086, 0x80072EFD, 0x80072EE7, 0x80072EE2, 0x80072F8F)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'NoNetwork'; $r.Retry | Should Be $true; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'kein passender Installer bzw. kein Manifest: NotFound ohne Retry (naechste Methode)' {
+    foreach ($c in @(0x8A150010, 0x8A150016, 0x8A150017)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'NotFound'; $r.Retry | Should Be $false; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'durch Wiederholen nicht loesbar: Failed ohne Retry' {
+    # Sicherheitspruefung, Richtlinie, Vereinbarung, nicht als Admin, Download verboten, System nicht unterstuetzt
+    foreach ($c in @(0x8A15002D, 0x8A15003A, 0x8A15010F, 0x8A150046, 0x8A150056, 0x8A15006C, 0x8A150113)) {
+      $r = Get-ExitCodeInfo $c
+      $r.Result | Should Be 'Failed'; $r.Retry | Should Be $false; $r.Message | Should Not Match '0x|Exit-Code'
+    }
+  }
+  It 'Abhaengigkeit fehlt bzw. Dienst beschaeftigt: Retry' {
+    foreach ($c in @(0x8A150104, 0x8A150110)) { $r = Get-ExitCodeInfo $c; $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Match 'Abhängigkeit' }
+    $r = Get-ExitCodeInfo 0x8A15006D; $r.Result | Should Be 'Busy'; $r.Retry | Should Be $true
+  }
   It 'DiskFull: 0x8A150105' { (Get-ExitCodeInfo 0x8A150105).Result | Should Be 'DiskFull' }
   It 'Hash-Fehler: Failed mit Retry' {
     $r = Get-ExitCodeInfo 0x8A150011; $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Match 'Hash'
@@ -125,6 +149,15 @@ Describe 'Get-ExitCodeInfo – ganze Tabelle' {
     $r = Get-ExitCodeInfo 5
     $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Be 'Exit-Code 5 (0x00000005)'
     (Get-ExitCodeInfo -1).Message | Should Be 'Exit-Code -1 (0xFFFFFFFF)'
+  }
+  It 'gescheiterter oder abgestuerzter Installer, HTTP-Fehler: Klartext statt nacktem Code, weiter mit Retry' {
+    foreach ($p in @(
+        @(1603, 'Installer meldet Fehler 1603'), @(0x8A150006, 'Installer ist gescheitert'), @(0x8A150001, 'Interner Fehler von winget'),
+        @(-1073740791, 'Installer ist abgestürzt (0xC0000409)'), @(3221225477, 'Installer ist abgestürzt (0xC0000005)'),
+        @(0x80190193, 'Server meldet HTTP-Fehler 403'), @(0x801901F7, 'Server meldet HTTP-Fehler 503'))) {
+      $r = Get-ExitCodeInfo $p[0]
+      $r.Result | Should Be 'Failed'; $r.Retry | Should Be $true; $r.Message | Should Be $p[1]
+    }
   }
   It 'versteht auch die vorzeichenlose Schreibweise (2316632161 = 0x8A150061)' {
     (Get-ExitCodeInfo 2316632161).Result | Should Be 'AlreadyInstalled'
@@ -230,6 +263,55 @@ Describe 'Get-ProgressFromLine – Einheiten' {
   It 'leer' { Get-ProgressFromLine '' | Should BeNullOrEmpty }
 }
 
+Describe 'Get-DeliveryProgress (Stand laut Übermittlungsoptimierung)' {
+  $u = 'https://a.example/x.exe'
+  It 'nimmt den laufenden Download mit dieser Adresse' {
+    Mock Get-DeliveryOptimizationStatus {
+      [pscustomobject]@{ SourceURL = 'https://b.example/y.exe'; Status = 'Downloading'; TotalBytesDownloaded = 900; FileSize = 1000 }
+      [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Downloading'; TotalBytesDownloaded = 250; FileSize = 1000 }
+      [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Caching'; TotalBytesDownloaded = 1000; FileSize = 1000 }
+    }
+    $d = Get-DeliveryProgress -Url @('https://c.example/', $u)
+    $d.Done | Should Be 250; $d.Total | Should Be 1000
+  }
+  It 'läuft keiner mehr, den fertigen' {
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Caching'; TotalBytesDownloaded = 1000; FileSize = 1000 } }
+    (Get-DeliveryProgress -Url $u).Done | Should Be 1000
+  }
+  It 'fremde Adresse, unbekannte Größe oder Fehler: nichts' {
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://b.example/y.exe'; Status = 'Downloading'; TotalBytesDownloaded = 9; FileSize = 10 } }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+    Mock Get-DeliveryOptimizationStatus { [pscustomobject]@{ SourceURL = 'https://a.example/x.exe'; Status = 'Downloading'; TotalBytesDownloaded = 9; FileSize = 0 } }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+    Mock Get-DeliveryOptimizationStatus { throw 'Dienst aus' }
+    Get-DeliveryProgress -Url $u | Should BeNullOrEmpty
+  }
+}
+
+Describe 'New-WingetProgressCallback' {
+  It 'merkt sich die Adresse aus der Ausgabe und trägt den Stand ein; $true nur bei neuen Daten' {
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    $script:DoneBytes = 100
+    Mock Get-DeliveryProgress { @{ Done = $script:DoneBytes; Total = 1000 } }
+    $cb = New-WingetProgressCallback -State $state -Key 'foo.bar'
+    & $cb.OnTick | Should Be $false   # Adresse noch unbekannt
+    & $cb.OnLine 'https://a.example/x.exe wird heruntergeladen'
+    & $cb.OnTick | Should Be $true
+    $state.Items['foo.bar'].Progress | Should Be 10
+    & $cb.OnTick | Should Be $false
+    $script:DoneBytes = 500
+    & $cb.OnTick | Should Be $true
+    $state.Items['foo.bar'].Progress | Should Be 50
+    Assert-MockCalled Get-DeliveryProgress -Scope It -Times 3 -Exactly -ParameterFilter { $Url -contains 'https://a.example/x.exe' }
+  }
+  It 'ohne State (z. B. in Tests) nur die Frist' {
+    Mock Get-DeliveryProgress { @{ Done = 1; Total = 1000 } }
+    $cb = New-WingetProgressCallback -State $null -Key 'foo.bar'
+    & $cb.OnLine 'Downloading https://a.example/x.exe'
+    & $cb.OnTick | Should Be $true
+  }
+}
+
 Describe 'Get-WingetVersion' {
   It 'liest die Version aus --version' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "v1.30.320`r`n" } }
@@ -291,6 +373,8 @@ Describe 'Invoke-FileDownload' {
   It 'Fehler beim Verbinden: Ok=$false, keine .part-Datei' {
     $d = Join-Path $TestDrive 'y.exe'
     $r = Invoke-FileDownload -Url 'https://host.invalid/y.exe' -Destination $d -TimeoutSec 10
+    $r.Reason | Should Match '^Download fehlgeschlagen: .*host\.invalid'
+    $r.Reason | Should Not Match 'GetResponse'   # nicht 'Ausnahme beim Aufrufen von "GetResponse" mit ...'
     $r.Ok | Should Be $false
     Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
   }
@@ -380,8 +464,153 @@ Describe 'Test-ChocoPackageExists' {
   }
 }
 
+Describe 'Get-WingetSourceArgument (eine gestoerte Quelle darf die andere nicht mitreissen)' {
+  It 'normale Paket-ID -> Quelle winget' {
+    Get-WingetSourceArgument -PackageId '7zip.7zip' | Should Be '--source winget'
+    Get-WingetSourceArgument -PackageId 'Microsoft.VCRedist.2015+.x64' | Should Be '--source winget'
+  }
+  It 'Store-ID (12 Zeichen mit 9 oder 14 Zeichen mit XP) -> Quelle msstore' {
+    Get-WingetSourceArgument -PackageId '9NKSQGP7F2NH' | Should Be '--source msstore'
+    Get-WingetSourceArgument -PackageId 'XP89DCGQ3K6VLD' | Should Be '--source msstore'
+  }
+}
+
+Describe 'Get-WingetPackageInfo (winget show)' {
+  $sha = 'f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48'
+  function Get-TestShowOutput {
+    param([string]$Type, [string[]]$After = @())
+    return (@('Found Foo [Foo.Bar]', 'Version: 1', 'Release Notes:', '  - type: exe', 'Installer:', ('  Installer Type: ' + $Type),
+        '  Installer Url: https://example.com/foo', ('  Installer SHA256: ' + $sha), '  Offline Distribution Supported: true') + $After) -join "`r`n"
+  }
+  It 'fragt nur lesend ab, mit fester Quelle und Bereich' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'inno') } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $true; $i.Type | Should Be 'inno'; $i.HasDependencies | Should Be $false
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly -ParameterFilter {
+      $Arguments -eq 'show --id Foo.Bar --exact --source winget --scope machine --accept-source-agreements --disable-interactivity'
+    }
+  }
+  It 'erkennt Zip-Pakete und Abhängigkeiten' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'nullsoft (zip)') } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').Type | Should Be 'nullsoft (zip)'
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = (Get-TestShowOutput 'wix' @('  Dependencies: ', '    - Package Dependencies: ', '        Microsoft.VCRedist.2015+.x64')) } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').HasDependencies | Should Be $true
+  }
+  It 'versteht auch die Ausgabe auf Deutsch' {
+    $de = "Gefunden Foo [Foo.Bar]`r`nInstallationsprogramm:`r`n  Installertyp: burn`r`n  Installations-URL: https://example.com/a.exe`r`n  SHA256 des Installationsprogramms: $sha`r`n"
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = $de } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar'
+    $i.Applicable | Should Be $true; $i.Type | Should Be 'burn'
+  }
+  It 'kein passender Installer, unbekannte ID und Zeitüberschreitung' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "Found Foo [Foo.Bar]`r`nInstaller:`r`n  No applicable installer found; see logs for more details.`r`n" } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be 0
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = -1978335212; TimedOut = $false; Output = 'No package found matching input criteria.' } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be -1978335212
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = -1; TimedOut = $true; Output = '' } }
+    (Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar').Applicable | Should Be $false
+  }
+  It 'Exit-Code 0 ohne Ausgabe ist keine Antwort (nicht: "kein passender Installer")' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = "`r`n" } }
+    $i = Get-WingetPackageInfo -WingetPath 'C:\w.exe' -PackageId 'Foo.Bar' -Scope 'machine'
+    $i.Applicable | Should Be $false; $i.ExitCode | Should Be -1
+  }
+}
+
+Describe 'Invoke-MethodDownload – winget: Installer für alle Benutzer, Zip, getarnte Installer' {
+  # winget nimmt ohne Vorgabe den Installer fuer den einzelnen Benutzer. Der laeuft ohne Adminrechte, und Git/IntelliJ
+  # oeffnen dann selbst eine Rechteabfrage - mitten im unbeaufsichtigten Lauf.
+  Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
+  $prog = [pscustomobject]@{ Key = 'foo.bar'; Name = 'Foo'; WingetId = 'Foo.Bar'; ChocoId = ''; Url = ''; Args = ''; Sha256 = '' }
+  $tools = @{ Winget = 'C:\w.exe'; WingetCanDownload = $true }
+  $seen = New-Object System.Collections.ArrayList
+  $yaml = @{ Lines = @() }
+  Mock Invoke-ProcessWithTimeout {
+    [void]$seen.Add($Arguments)
+    if ($yaml.FailMachine -and $Arguments -match '--scope machine') { return @{ ExitCode = 0x8A150010; TimedOut = $false; Output = '' } }
+    $dir = [regex]::Match($Arguments, '-d "([^"]+)"').Groups[1].Value
+    Set-Content (Join-Path $dir 'App.yaml') -Encoding UTF8 -Value $yaml.Lines
+    Set-Content (Join-Path $dir 'App.exe') -Value 'x'
+    @{ ExitCode = 0; TimedOut = $false; Output = '' }
+  }
+  function New-TestInfo { param([bool]$Applicable, [string]$Type, [bool]$Deps) @{ ExitCode = 0; Applicable = $Applicable; Type = $Type; HasDependencies = $Deps } }
+
+  It 'gibt es einen Installer für alle Benutzer, wird der geladen und als Admin gestartet' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: nullsoft', '  Scope: machine')
+    Mock Get-WingetPackageInfo { New-TestInfo ($Scope -eq 'machine') 'nullsoft' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $false; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 1; $seen[0] | Should Match '^download --id Foo\.Bar .* --scope machine$'
+  }
+  It 'sonst der für den Benutzer, ohne Adminrechte' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: nullsoft', '  Scope: user')
+    Mock Get-WingetPackageInfo { New-TestInfo ($Scope -ne 'machine') 'nullsoft' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $true
+    $seen.Count | Should Be 1; $seen[0] | Should Not Match '--scope'
+  }
+  It 'Store-Pakete (MSIX) werden nicht für alle Benutzer eingerichtet' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: msix')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'msix' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 1; $seen[0] | Should Not Match '--scope'
+  }
+  It 'passt der Installer doch nicht, ohne --scope noch einmal' {
+    $seen.Clear(); $yaml.FailMachine = $true; $yaml.Lines = @('Installers:', '- InstallerType: inno')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'inno' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $yaml.FailMachine = $false
+    $r.Ok | Should Be $true; $r.Job.Kind | Should Be 'local'; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 2; $seen[1] | Should Not Match '--scope'
+  }
+  It 'bleibt die Abfrage ohne Antwort, trotzdem zuerst den für alle Benutzer verlangen' {
+    $seen.Clear(); $yaml.Lines = @('Installers:', '- InstallerType: inno', '  Scope: machine')
+    Mock Get-WingetPackageInfo { @{ ExitCode = -1; Applicable = $false; Type = ''; HasDependencies = $false } }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.AsLimitedUser | Should Be $false; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 1; $seen[0] | Should Match '--scope machine$'
+    $seen.Clear(); $yaml.FailMachine = $true; $yaml.Lines = @('Installers:', '- InstallerType: inno', '  Scope: user')
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $yaml.FailMachine = $false
+    $r.Ok | Should Be $true; [string]$r.Job.Scope | Should Be ''
+    $seen.Count | Should Be 2; $seen[1] | Should Not Match '--scope'
+  }
+  It 'Zip-Pakete und Pakete mit Abhängigkeiten installiert winget selbst: nicht vorher schon laden' {
+    $seen.Clear()
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'nullsoft (zip)' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; $r.Job.Scope | Should Be 'machine'
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'portable (zip)' $false }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; [string]$r.Job.Scope | Should Be ''
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'wix' $true }
+    $r = Invoke-MethodDownload -Program $prog -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'winget-install'; $r.Job.Scope | Should Be 'machine'
+    $seen.Count | Should Be 0
+  }
+  It 'Roblox: als "portable" eingetragener Installer wird ausgeführt statt nur abgelegt, und zwar als Benutzer' {
+    $seen.Clear(); $yaml.Lines = @('InstallerType: portable', 'InstallerSwitches:', '  Silent: -install -silent', 'Installers:', '- Architecture: x64',
+      '  InstallerUrl: https://setup.rbxcdn.com/version-4ea8e85481e34f46-RobloxPlayerInstaller.exe')
+    Mock Get-WingetPackageInfo { New-TestInfo $true 'portable' $false }
+    $rb = [pscustomobject]@{ Key = 'roblox.roblox'; Name = 'Roblox'; WingetId = 'Roblox.Roblox'; Args = '' }
+    $r = Invoke-MethodDownload -Program $rb -Method 'winget' -Tools $tools -WorkDir $TestDrive
+    $r.Job.Kind | Should Be 'local'; $r.Job.Arguments | Should Be '-install -silent'; $r.Job.AsLimitedUser | Should Be $true
+    [string]$r.Job.PackageId | Should Be ''   # kein Rueckfall auf "winget install": das meldet Erfolg, ohne Roblox zu installieren
+  }
+  It 'echte portable Programme installiert weiter winget' {
+    $m = @{ InstallerType = 'portable'; Silent = '/S'; InstallerUrl = 'https://example.com/tool.exe' }
+    Get-SilentInstallCommand -Manifest $m -InstallerPath 'C:\t\tool.exe' | Should BeNullOrEmpty
+    $m = @{ InstallerType = 'portable'; InstallerUrl = 'https://example.com/tool-setup.exe' }
+    Get-SilentInstallCommand -Manifest $m -InstallerPath 'C:\t\tool.exe' | Should BeNullOrEmpty
+  }
+}
+
 Describe 'Invoke-MethodDownload – winget' {
   Mock Invoke-AsLimitedUser { throw 'darf im Download nicht laufen' }
+  Mock Get-WingetPackageInfo { @{ ExitCode = 0; Applicable = $false; Type = ''; HasDependencies = $false } }
   $prog = [pscustomobject]@{ Key = 'foo.bar'; Name = 'Foo'; WingetId = 'Foo.Bar'; ChocoId = ''; Url = ''; Args = ''; Sha256 = '' }
 
   It 'winget zu alt -> winget install über die Warteschlange, kein Download' {
@@ -438,8 +667,21 @@ Describe 'Invoke-MethodDownload – winget' {
     $probe.Progress | Should Be 25
     $state.Items['foo.bar'].Progress | Should Be 100
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -ParameterFilter {
-      $FilePath -eq 'C:\w.exe' -and $Arguments -like 'download --id Foo.Bar --exact -d "*" --accept-source-agreements --accept-package-agreements --disable-interactivity'
+      $FilePath -eq 'C:\w.exe' -and $Arguments -like 'download --id Foo.Bar --exact --source winget -d "*" --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
+  }
+  It 'zeigt während des Ladens den Stand und verlängert dabei die Frist' {
+    $probe = @{}
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    Mock Get-DeliveryProgress { @{ Done = 400; Total = 1000 } }
+    Mock Invoke-ProcessWithTimeout {
+      & $OnOutputLine 'Downloading https://a.example/foo.exe'
+      $probe.Alive = & $OnTick
+      $probe.Progress = $state.Items['foo.bar'].Progress
+      @{ ExitCode = -1978335212; TimedOut = $false; Output = '' }
+    }
+    [void](Invoke-MethodDownload -Program $prog -Method 'winget' -Tools @{ Winget = 'C:\w.exe'; WingetCanDownload = $true } -WorkDir $TestDrive -State $state)
+    $probe.Alive | Should Be $true; $probe.Progress | Should Be 40
   }
   It 'Download ok, aber zip -> winget install' {
     Mock Invoke-ProcessWithTimeout {
@@ -630,6 +872,16 @@ Describe 'HTTPS bei jeder Weiterleitung' {
     $r.Ok | Should Be $false; $r.Reason | Should Match 'HTTPS'
     Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
   }
+  Context 'Abbruch im Hauptthread (Strg+C)' {
+    It 'Invoke-FileDownload hört sofort auf, keine Dateien' {
+      Mock Get-HttpResponseOnce { New-FakeResponse -Status 200 -Body ([byte[]](1..200)) }
+      Mock Invoke-MainTick { $true }
+      $d = Join-Path $TestDrive 'h.bin'
+      $r = Invoke-FileDownload -Url 'https://a.example/h.bin' -Destination $d -TimeoutSec 5
+      $r.Ok | Should Be $false; $r.Reason | Should Be 'Abgebrochen'
+      Test-Path $d | Should Be $false; Test-Path "$d.part" | Should Be $false
+    }
+  }
   It 'Invoke-FileDownload: gestreamt, Fortschritt, erst am Ende umbenannt' {
     $body = [byte[]](1..200)
     Mock Get-HttpResponseOnce { New-FakeResponse -Status 200 -Body $body }
@@ -709,6 +961,17 @@ Describe 'Invoke-MethodDownload – direct' {
     $r.Job.FilePath | Should Be 'msiexec.exe'
     $r.Job.Arguments | Should Match '^/i ".+a\.msi" /qn /norestart$'
   }
+  It 'Adresse ohne Dateinamen (".../download/latest"): der Inhalt bestimmt den Typ' {
+    Mock Test-DownloadTrust { @{ Ok = $true; Reason = '' } }
+    $p = [pscustomobject]@{ Key = 'l'; Name = 'L'; Url = 'https://example.com/download/latest'; Args = ''; Sha256 = '' }
+    Mock Invoke-FileDownload { [IO.File]::WriteAllBytes($Destination, [byte[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1)); @{ Ok = $true; Reason = '' } }
+    $r = Invoke-MethodDownload -Program $p -Method 'direct' -Tools @{} -WorkDir $TestDrive
+    $r.Job.FilePath | Should Be 'msiexec.exe'
+    $r.Job.Arguments | Should Match '^/i ".+\\setup\.msi" /qn /norestart$'
+    Test-Path -LiteralPath ([regex]::Match($r.Job.Arguments, '"([^"]+)"').Groups[1].Value) | Should Be $true
+    Mock Invoke-FileDownload { [IO.File]::WriteAllBytes($Destination, [byte[]](0x4D, 0x5A, 0x90, 0)); @{ Ok = $true; Reason = '' } }
+    (Invoke-MethodDownload -Program $p -Method 'direct' -Tools @{} -WorkDir $TestDrive).Job.FilePath | Should Match '\\setup\.exe$'
+  }
   It 'Signatur/Hash falsch -> Ok=$false, Datei gelöscht' {
     Mock Invoke-FileDownload { Set-Content $Destination 'x'; @{ Ok = $true; Reason = '' } }
     Mock Test-DownloadTrust { @{ Ok = $false; Reason = 'Signatur ungültig' } }
@@ -781,15 +1044,58 @@ Describe 'Invoke-InstallJob – Kommandos und Ergebnis' {
     $r = Invoke-InstallJob -Job @{ Key = 'foo.bar'; Method = 'winget'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false } -Tools $tools -TimeoutSec 60
     $r.Result | Should Be 'AlreadyInstalled'
     Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -ParameterFilter {
-      $FilePath -eq 'C:\w.exe' -and $Arguments -eq 'install --id Foo.Bar --exact --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
+      $FilePath -eq 'C:\w.exe' -and $Arguments -eq 'install --id Foo.Bar --exact --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
     }
+  }
+  It 'winget-install: Stand beim Laden, Frist erst ohne neue Daten' {
+    $probe = @{}
+    $state = @{ Items = @{ 'foo.bar' = @{ Key = 'foo.bar'; Progress = 0 } } }
+    Mock Get-DeliveryProgress { @{ Done = 700; Total = 1000 } }
+    Mock Invoke-ProcessWithTimeout {
+      & $OnOutputLine 'Downloading https://a.example/foo.zip'
+      $probe.Alive = & $OnTick
+      $probe.Progress = $state.Items['foo.bar'].Progress
+      @{ ExitCode = 0; TimedOut = $false; Output = '' }
+    }
+    $r = Invoke-InstallJob -Job @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false } -Tools $tools -TimeoutSec 60 -State $state
+    $r.Result | Should Be 'Success'
+    $probe.Alive | Should Be $true; $probe.Progress | Should Be 70
   }
   It 'winget-install als Benutzer: --scope user über Invoke-AsLimitedUser' {
     Mock Invoke-AsLimitedUser { @{ ExitCode = 0; TimedOut = $false } }
     Mock Invoke-ProcessWithTimeout { throw 'falscher Weg' }
     $r = Invoke-InstallJob -Job @{ Key = 'spotify.spotify'; Kind = 'winget-install'; PackageId = 'Spotify.Spotify'; AsLimitedUser = $true } -Tools $tools -TimeoutSec 60
     $r.Result | Should Be 'Success'
-    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Spotify.Spotify --exact --silent * --scope user' }
+    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Spotify.Spotify --exact --source winget --silent * --scope user' }
+  }
+  It 'winget-install als Benutzer: kein Installer für --scope user -> genau einmal ohne diese Angabe' {
+    $seen = New-Object System.Collections.ArrayList
+    Mock Invoke-AsLimitedUser { [void]$seen.Add($Arguments); @{ ExitCode = $(if ($Arguments -match '--scope') { 0x8A150010 } else { 0 }); TimedOut = $false } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $true }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    $seen.Count | Should Be 2
+    $seen[1] | Should Be 'install --id Foo.Bar --exact --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
+    Mock Invoke-AsLimitedUser { [void]$seen.Add($Arguments); @{ ExitCode = 0x8A150010; TimedOut = $false } }
+    $seen.Clear()
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'NotFound'
+    $seen.Count | Should Be 2
+  }
+  It 'winget-install für alle Benutzer: --scope machine, passt das nicht, einmal ohne' {
+    $seen = New-Object System.Collections.ArrayList
+    Mock Invoke-ProcessWithTimeout { [void]$seen.Add($Arguments); @{ ExitCode = $(if ($Arguments -match '--scope') { 0x8A150010 } else { 0 }); TimedOut = $false; Output = '' } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false; Scope = 'machine' }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    $seen.Count | Should Be 2
+    $seen[0] | Should Match ' --disable-interactivity --scope machine$'
+    $seen[1] | Should Not Match '--scope'
+  }
+  It 'winget-install: Installer verweigert Administratorrechte -> genau einmal als normaler Benutzer' {
+    Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0x8A150056; TimedOut = $false; Output = '' } }
+    Mock Invoke-AsLimitedUser { @{ ExitCode = 0; TimedOut = $false } }
+    $job = @{ Key = 'foo.bar'; Kind = 'winget-install'; PackageId = 'Foo.Bar'; AsLimitedUser = $false }
+    (Invoke-InstallJob -Job $job -Tools $tools -TimeoutSec 60).Result | Should Be 'Success'
+    Assert-MockCalled Invoke-ProcessWithTimeout -Scope It -Times 1 -Exactly
+    Assert-MockCalled Invoke-AsLimitedUser -Scope It -Times 1 -Exactly -ParameterFilter { $FilePath -eq 'C:\w.exe' -and $Arguments -like 'install --id Foo.Bar *' }
   }
   It 'choco-install: exaktes Kommando' {
     Mock Invoke-ProcessWithTimeout { @{ ExitCode = 0; TimedOut = $false; Output = '' } }

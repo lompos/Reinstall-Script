@@ -2,6 +2,7 @@
 # Wird per Dot-Sourcing geladen. Windows PowerShell 5.1.
 
 $script:PL_IdPattern     = '^[A-Za-z0-9][\w.+-]*\.[\w.+-]+$'
+$script:PL_StoreIdPattern = '^(9[A-Z0-9]{11}|XP[A-Z0-9]{12})$'   # Produkt-IDs aus dem Microsoft Store
 $script:PL_KnownPrefixes = @('winget', 'choco', 'url', 'args', 'needs', 'sha256')
 
 function ConvertFrom-ProgramLine {
@@ -46,7 +47,7 @@ function ConvertFrom-ProgramLine {
         }
         elseif ($i -eq 0) {
             # erstes Segment ohne bekanntes Präfix: winget-ID oder Name
-            if ($seg -match $script:PL_IdPattern) { $wingetId = $seg } else { $name = $seg }
+            if ($seg -match $script:PL_IdPattern -or $seg -cmatch $script:PL_StoreIdPattern) { $wingetId = $seg } else { $name = $seg }
         }
         # übrige Segmente mit unbekanntem Präfix oder ohne Präfix: ignorieren
     }
@@ -83,6 +84,9 @@ function Read-ProgramList {
     foreach ($line in $lines) {
         $p = ConvertFrom-ProgramLine -Line $line
         if ($null -eq $p) { continue }
+        if (-not $p.Url -and $p.Raw -match '\|\s*url:\s*([^|\s]+)' -and (Get-Command Write-Log -ErrorAction SilentlyContinue)) {
+            Write-Log -Level Warn -Message ('{0}: Download-Adresse ignoriert, sie muss mit https:// beginnen: {1}' -f $p.Name, $Matches[1])
+        }
         if (-not $byKey.ContainsKey($p.Key)) {
             $byKey[$p.Key] = $p
             [void]$order.Add($p.Key)

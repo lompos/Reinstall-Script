@@ -52,6 +52,155 @@ function Invoke-TestProcess {
   return @{ ExitCode = $code; TimedOut = (-not $done); Output = ([string]$out.Result + [string]$err.Result) }
 }
 
+# ------------------------------------------------------------------ Phase 0 (alle Schritte durch Attrappen ersetzt)
+
+function Set-PhaseTestContext {
+  # Anzeige-Kontext wie in Invoke-InstallRun, im Klartext-Modus
+  param([DateTime]$StartTime = (Get-Date))
+  $Script:InstallCtx = @{
+    PrereqRows = (New-Object System.Collections.ArrayList); Plain = $true; DryRun = $true; Phase = 'Voraussetzungen'
+    StartTime = $StartTime; Clock = [Diagnostics.Stopwatch]::StartNew()
+    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+  }
+}
+
+Describe 'Invoke-Phase0: Startzeit nach dem Stellen der Uhr' {
+  foreach ($f in 'Test-SystemRequirements', 'Test-FreeSpace', 'Test-InternetConnection', 'Sync-SystemTime', 'Test-PendingReboot', 'Test-Helpers') {
+    Mock $f { New-PrereqItem -Name 'Test' -Status 'Erfolgreich' }
+  }
+  Mock Initialize-Winget { @{ Path = 'C:\w.exe'; Version = [version]'1.30'; Item = (New-PrereqItem -Name 'winget' -Status 'Erfolgreich') } }
+  Mock Write-Host { }
+  It 'nimmt die neue Uhrzeit (sonst beendet Strg+C die eigenen Prozesse nicht und die Laufzeit stimmt nicht)' {
+    $s = New-TestItems -Lines @('Foo.Bar')
+    $s.StartTime = (Get-Date).AddHours(2)   # die Uhr ging beim Start zwei Stunden vor
+    Set-PhaseTestContext -StartTime $s.StartTime
+    (Invoke-Phase0 -State $s -Programs @() -DryRun $true -IsAdmin $true).Abort | Should BeNullOrEmpty
+    ($s.StartTime -le (Get-Date)) | Should Be $true
+    ($Script:InstallCtx.StartTime -le (Get-Date)) | Should Be $true
+  }
+  It 'die Laufzeit-Anzeige springt dabei nicht zurück' {
+    Mock Sync-SystemTime { $script:SyncAt = Get-Date; New-PrereqItem -Name 'Systemzeit' -Status 'Erfolgreich' }
+    $s = New-TestItems -Lines @('Foo.Bar')
+    Set-PhaseTestContext
+    Start-Sleep -Milliseconds 50
+    [void](Invoke-Phase0 -State $s -Programs @() -DryRun $true -IsAdmin $true)
+    ($Script:InstallCtx.StartTime -lt $script:SyncAt) | Should Be $true
+    $s.StartTime | Should Be $Script:InstallCtx.StartTime
+  }
+}
+
+Describe 'Invoke-ProgramPhase: Laufzeiten zuerst, Wiederholungen erst ganz am Ende' {
+  Mock Get-InstalledInventory { $null }
+  Mock Wait-RetryPause { }
+  Mock Write-Host { }
+  function Invoke-Batch {
+    # ersetzt nur in diesem Describe die echte Funktion (Mock scheitert in Pester 3.4 an ihrem Parameter MaxParallel)
+    param($State, $Keys, $MaxParallel, $Render)
+    foreach ($k in $Keys) {
+      $it = $State.Items[$k]
+      if ([string]$it.Status -ne 'Wartend') { continue }
+      [void]$script:PhaseLog.Add(('{0}#{1}' -f $k, $it.Attempt))
+      if ($k -eq 'rt.b' -and [int]$it.Attempt -eq 1) { $it.Status = 'Fehlgeschlagen'; $it.Retry = $true } else { $it.Status = 'Erfolgreich' }
+    }
+  }
+  function Start-TestPhase {
+    param($State)
+    $script:PhaseLog = New-Object System.Collections.ArrayList
+    Set-PhaseTestContext
+    Invoke-ProgramPhase -State $State -Runtimes @($State.Items['rt.a'].Program, $State.Items['rt.b'].Program) -MaxParallel 5 -Retries 2
+  }
+
+  It 'eine gescheiterte Laufzeit hält die Programme nicht auf' {
+    $s = New-TestItems -Lines @('Rt.A', 'Rt.B', 'Prog.C', 'Prog.D')
+    Start-TestPhase -State $s
+    ($script:PhaseLog -join ' ') | Should Be 'rt.a#1 rt.b#1 prog.c#1 prog.d#1 rt.b#2'
+    $s.Items['rt.b'].Status | Should Be 'Erfolgreich'
+    @($Script:InstallCtx.PrereqRows | Where-Object { $_.Name -eq 'Laufzeiten' })[0].Status | Should Be 'Erfolgreich'
+  }
+  It 'sie wird auch wiederholt, wenn sonst nichts mehr zu tun ist' {
+    $s = New-TestItems -Lines @('Rt.A', 'Rt.B', 'Prog.C') -Status @{ 'prog.c' = 'Bereits installiert' }
+    Start-TestPhase -State $s
+    ($script:PhaseLog -join ' ') | Should Be 'rt.a#1 rt.b#1 rt.b#2'
+  }
+  It 'nichts offen: kein Durchlauf' {
+    $s = New-TestItems -Lines @('Rt.A', 'Rt.B') -Status @{ 'rt.a' = 'Bereits installiert'; 'rt.b' = 'Bereits installiert' }
+    Start-TestPhase -State $s
+    $script:PhaseLog.Count | Should Be 0
+  }
+}
+
+Describe 'Show-InstallScreen: Voraussetzungen nach Phase 0 nur noch kurz' {
+  Mock Write-Screen { $script:RowCount = @($PrereqRows).Count }
+  It 'zeigt während der Prüfungen jede Zeile, danach die erledigten zusammengefasst' {
+    $s = New-TestItems -Lines @('Foo.Bar')
+    Set-PhaseTestContext
+    $Script:InstallCtx.Plain = $false
+    foreach ($n in 'System', 'Internet', 'winget') { [void](Add-PrereqRow -Name $n -Status 'Erfolgreich') }
+    Show-InstallScreen -State $s
+    $script:RowCount | Should Be 3
+    $Script:InstallCtx.Phase = 'Programme'
+    Show-InstallScreen -State $s
+    $script:RowCount | Should Be 1
+  }
+}
+
+Describe 'Set-RunPriority (Anzeige, Strg+C und Nachrücken auch bei voll ausgelasteter CPU)' {
+  It 'etwas Vorrang für diesen Prozess, gestartete Programme laufen normal' {
+    $p = [Diagnostics.Process]::GetCurrentProcess()
+    $before = $p.PriorityClass
+    try {
+      $p.PriorityClass = 'Normal'
+      Set-RunPriority -Class 'AboveNormal' | Should Be 'Normal'   # der alte Wert, um ihn am Ende zurückzustellen
+      $p.Refresh(); $p.PriorityClass | Should Be 'AboveNormal'
+      & powershell.exe -NoProfile -Command '[string](Get-Process -Id $PID).PriorityClass' | Should Be 'Normal'
+      Set-RunPriority -Class 'Normal' | Should Be 'AboveNormal'
+      $p.Refresh(); $p.PriorityClass | Should Be 'Normal'
+    } finally { $p.PriorityClass = $before }
+  }
+}
+
+Describe 'Set-KeepAwake (kein Energiesparmodus während des Laufs)' {
+  It 'setzt und löscht die Anforderung (nur für diesen Prozess)' {
+    Set-KeepAwake -On $true | Should Be $true
+    # SetThreadExecutionState liefert den vorherigen Zustand: ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    [ReinstallScript.ConsoleApi]::SetThreadExecutionState([uint32]2147483649) | Should Be 2147483649
+    Set-KeepAwake -On $false | Should Be $true
+    [ReinstallScript.ConsoleApi]::SetThreadExecutionState([uint32]2147483648) | Should Be 2147483648
+  }
+  It 'wirft nie' {
+    Mock Initialize-ConsoleApi { throw 'kein Compiler' }
+    Set-KeepAwake -On $true | Should Be $false
+  }
+}
+
+Describe 'Get-OutputDir (Log und Fehlerliste)' {
+  It 'der Script-Ordner, wenn er beschreibbar ist; keine Testdatei bleibt liegen' {
+    $d = Join-Path $TestDrive 'out [1]'
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+    Get-OutputDir -ScriptDir $d | Should Be $d
+    @(Get-ChildItem -LiteralPath $d -Force).Count | Should Be 0
+  }
+  It 'sonst ein Ordner im Benutzerprofil' {
+    Get-OutputDir -ScriptDir (Join-Path $TestDrive 'gibt es nicht') | Should Be (Join-Path $env:USERPROFILE 'Reinstall-Script')
+  }
+}
+
+Describe 'Unblock-ScriptFiles' {
+  It 'entsperrt nur die eigenen Dateien, nicht alles im Ordner (z. B. Downloads)' {
+    $d = Join-Path $TestDrive 'Downloads [neu]'
+    New-Item -ItemType Directory -Path (Join-Path $d 'lib') -Force | Out-Null
+    foreach ($f in 'Start.bat', 'Install.ps1', 'lib\Engine.ps1', 'fremd.exe', 'lib\fremd.dll') {
+      [IO.File]::WriteAllText((Join-Path $d $f), 'x')
+      Set-Content -LiteralPath (Join-Path $d $f) -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3"
+    }
+    Unblock-ScriptFiles -Root $d
+    $left = @(foreach ($f in 'Start.bat', 'Install.ps1', 'lib\Engine.ps1', 'fremd.exe', 'lib\fremd.dll') {
+        if (Get-Item -LiteralPath (Join-Path $d $f) -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue) { $f }
+      })
+    $left -join '|' | Should Be 'fremd.exe|lib\fremd.dll'
+  }
+}
+
 # ------------------------------------------------------------------ Parameter
 
 Describe 'Resolve-ListFilePath' {
@@ -483,6 +632,11 @@ Describe 'Get-SummaryLines' {
     $t = (@(Get-SummaryLines -Items @($d.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $true -LogPath 'x' -ProgramsStarted $true) | ForEach-Object { $_.Text }) -join "`n"
     $t | Should Match 'DryRun'
     $t | Should Match 'Geplant \(DryRun\) \(2\): Foo\.DoesNotExist \(winget\), Nur Ein Name'
+    $t | Should Not Match 'Bitte prüfen'
+    $d.Items['foo.doesnotexist'].Reason = "winget kennt 'Foo.DoesNotExist' nicht"
+    $l = @(Get-SummaryLines -Items @($d.Items.Values) -PrereqRows @() -RebootNeeded $false -DryRun $true -LogPath 'x' -ProgramsStarted $true)
+    $t = ($l | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match "Bitte prüfen \(1\):\n  - Foo\.DoesNotExist: winget kennt 'Foo\.DoesNotExist' nicht"
   }
   It 'zeigt nach Abbruch in Phase 0 nur die Voraussetzungen und den Grund' {
     $t = (@(Get-SummaryLines -Items $items -PrereqRows $prereq -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $false -AbortReason 'Internet: Keine Internetverbindung') | ForEach-Object { $_.Text }) -join "`n"
@@ -811,6 +965,9 @@ Describe 'Install.ps1 -DryRun (Ende zu Ende mit Fake-Inventar)' {
 function Find-WorkingWinget { return $null }
 function Get-InstalledInventory {
   param($WingetPath, $ChocoPath, $ToolTimeoutSec)
+  $Script:InstallCtx.State.Cancel = $true; $tick = & $Script:MainTick; $Script:InstallCtx.State.Cancel = $false
+  Write-Host ('TICK=' + $tick)
+  Write-Host ('PRIO=' + [Diagnostics.Process]::GetCurrentProcess().PriorityClass)
   $ids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   [void]$ids.Add('7zip.7zip')
   [pscustomobject]@{ WingetIds = $ids; ArpNames = [string[]]@(); AppxNames = [string[]]@(); ChocoIds = (New-Object 'Collections.Generic.HashSet[string]') }
@@ -839,6 +996,14 @@ function Test-InstallerBusy { return $null }
     $r.Output | Should Match 'Foo\.DoesNotExist'
     $r.Output | Should Match 'Nur Ein Name'
   }
+  It 'lange Schritte im Hauptthread merken einen Abbruch (MainTick ist gesetzt)' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r.Output | Should Match 'TICK=True'
+  }
+  It 'läuft mit etwas Vorrang' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r.Output | Should Match 'PRIO=AboveNormal'
+  }
   It 'schreibt das Log in den Script-Ordner und keine Fehlerliste' {
     if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     @(Get-ChildItem -LiteralPath (Join-Path $root 'logs') -Filter 'Install_*.log').Count | Should Be 1
@@ -857,6 +1022,36 @@ function Test-InstallerBusy { return $null }
     [IO.File]::ReadAllText((Join-Path $root 'test liste.txt')) | Should Be $listText
   }
 
+  It 'schreibgeschützter Ordner: das Log liegt im Benutzerprofil, und die Ausgabe nennt es' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $ro = Join-Path $TestDrive 'nur lesen'
+    Copy-Item -LiteralPath $root -Destination $ro -Recurse
+    Remove-Item -LiteralPath (Join-Path $ro 'logs') -Recurse -Force
+    $profileDir = Join-Path $TestDrive 'profil'
+    New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+    $old = $env:USERPROFILE
+    & icacls.exe $ro /deny '*S-1-1-0:(OI)(CI)(WD,AD)' | Out-Null
+    try {
+      $env:USERPROFILE = $profileDir
+      $r3 = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq -ListFile "test liste.txt"' -f (Join-Path $ro 'Install.ps1')) -TimeoutSec 120
+    } finally {
+      $env:USERPROFILE = $old
+      & icacls.exe $ro /remove:d '*S-1-1-0' | Out-Null
+    }
+    $r3.ExitCode | Should Be 0
+    $log = [regex]::Match($r3.Output, 'Log: (.+?\.log)').Groups[1].Value
+    $log | Should Match ([regex]::Escape((Join-Path $profileDir 'Reinstall-Script\logs')))
+    Test-Path -LiteralPath $log | Should Be $true
+    $r3.Output | Should Match 'nicht beschreibbar'
+  }
+  It 'eingeschränktes PowerShell (Sicherheitsrichtlinie): klare Meldung statt rätselhafter Fehler' {
+    $cmd = '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''; & ''{0}'' -DryRun -SkipPrereq; exit $LASTEXITCODE' -f $script_
+    $r4 = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -Command "{0}"' -f $cmd) -TimeoutSec 60
+    $r4.TimedOut | Should Be $false
+    $r4.ExitCode | Should Be 1
+    $r4.Output | Should Match 'PowerShell-Skripte auf diesem PC nur'   # Umlaute kommen hier in der Zeichentabelle der Konsole
+    $r4.Output | Should Not Match 'Unerwarteter Fehler'
+  }
   It 'meldet eine fehlende Liste klar und endet mit 1' {
     if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $r2 = Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq -ListFile "gibt es nicht.txt"' -f $script_) -TimeoutSec 120
