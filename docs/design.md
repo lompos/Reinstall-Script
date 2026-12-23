@@ -63,7 +63,7 @@ Alle 3–6 Monate wird der PC neu aufgesetzt. Per Doppelklick auf `Start.bat` ri
 - Echte Läufe am 2026-12-22/23 auf Wegwerf-Rechnern von GitHub: jeweils die ganze Liste ohne VALORANT (44 Einträge).
   - Windows Server 2025 (x64): 41 installiert, 3 schon da, 0 gescheitert, 22 Minuten.
   - Windows Server 2022 ohne winget: winget selbst eingerichtet, 37 installiert, 6 schon da, ViGEm Bus Driver scheiterte (1603), 21 Minuten.
-  - Windows 11 (ARM64, 8 statt 20 Minuten Zeitlimit): 38 installiert, 5 schon da, Discord nicht (sein Installer zeigt ein Fehlerfenster), 63 Minuten. Ein zweiter Lauf erkannte alle 43 als installiert.
-  - Eigener Benutzer mit Rechteabfrage, kurze Liste: alles installiert, eine Abfrage (Discords eigener Helfer).
+  - Windows 11 (ARM64, 8 statt 20 Minuten Zeitlimit): 38 installiert, 5 schon da, Discord nicht (sein Installer zeigt ein Fehlerfenster), 63 Minuten. Ein zweiter Lauf (`-DryRun`) erkannte alle 43 als installiert. Die Anzeige stand dabei bis zu 20 s still.
+  - Eigener Benutzer mit Rechteabfrage, kurze Liste: alles installiert, je Lauf eine Rechteabfrage kurz nach Discord (einmal nachweislich Discords eigener Helfer, einmal Quelle nicht erfasst).
   - Störungen: kein Internet, falsche Uhr, gesperrte Hosts, kaputte Paketquelle, abgewürgter Lauf, Strg+C.
 - Nicht getestet: Windows 10, Windows 11 auf x64, VALORANT/Vanguard.
