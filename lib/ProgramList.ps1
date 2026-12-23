@@ -1,4 +1,4 @@
-﻿# ProgramList.ps1 - programme.txt parsen, zusammenführen, Fehlerliste schreiben.
+﻿# ProgramList.ps1 - Programmliste (Programme.ps1 oder eine Datei) parsen, zusammenführen, Fehlerliste schreiben.
 # Wird per Dot-Sourcing geladen. Windows PowerShell 5.1.
 
 $script:PL_IdPattern     = '^[A-Za-z0-9][\w.+-]*\.[\w.+-]+$'
@@ -70,20 +70,24 @@ function ConvertFrom-ProgramLine {
         Needs    = [string[]]$needs
         Sha256   = $sha
         Raw      = $Line.Trim()
+        Category = ''
     }
 }
 
-function Read-ProgramList {
+function ConvertTo-ProgramList {
+    # Zeilen -> Programme ohne Duplikate, in Listenreihenfolge. "# === Name ===" setzt die Kategorie der folgenden.
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Path)
+    param([Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines)
 
-    $lines  = Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
-    $order  = New-Object System.Collections.Generic.List[string]
-    $byKey  = @{}
+    $order    = New-Object System.Collections.Generic.List[string]
+    $byKey    = @{}
+    $category = ''
 
-    foreach ($line in $lines) {
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*#\s*={3,}\s*([^=\s].*?)\s*={3,}\s*$') { $category = $Matches[1]; continue }
         $p = ConvertFrom-ProgramLine -Line $line
         if ($null -eq $p) { continue }
+        $p.Category = $category
         if (-not $p.Url -and $p.Raw -match '\|\s*url:\s*([^|\s]+)' -and (Get-Command Write-Log -ErrorAction SilentlyContinue)) {
             Write-Log -Level Warn -Message ('{0}: Download-Adresse ignoriert, sie muss mit https:// beginnen: {1}' -f $p.Name, $Matches[1])
         }
@@ -108,6 +112,19 @@ function Read-ProgramList {
     return $result
 }
 
+function Read-ProgramList {
+    # Programme aus einer Datei (-ListFile, z. B. Programme_fehlgeschlagen.txt)
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    ConvertTo-ProgramList -Lines @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)
+}
+
+function Get-BuiltInPrograms {
+    # Die feste Programmliste aus Programme.ps1
+    ConvertTo-ProgramList -Lines @($Script:ProgrammListe -split '\r?\n')
+}
+
 function Export-FailedList {
     [CmdletBinding()]
     param(
@@ -117,7 +134,7 @@ function Export-FailedList {
 
     $out = New-Object System.Collections.Generic.List[string]
     [void]$out.Add('# Fehlgeschlagene Programme - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
-    [void]$out.Add('# Format wie programme.txt; diese Datei kann direkt als -ListFile verwendet werden.')
+    [void]$out.Add('# Format wie in lib\Programme.ps1; diese Datei kann direkt als -ListFile verwendet werden.')
 
     foreach ($p in $Programs) {
         if ($null -eq $p) { continue }

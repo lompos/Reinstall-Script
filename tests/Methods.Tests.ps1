@@ -804,7 +804,7 @@ Describe 'Chocolatey: geratene Namen absichern' {
     $r.Ok | Should Be $true; $r.Job.PackageId | Should Be 'spotify'
     Assert-MockCalled Get-ChocoFeedEntry -Scope It -Times 0 -Exactly
   }
-  It 'ChocoMap enthält bekannte Zuordnungen aus programme.txt' {
+  It 'ChocoMap enthält bekannte Zuordnungen aus der Programmliste' {
     foreach ($pair in @(@('7zip.7zip', '7zip'), @('Git.Git', 'git'), @('Brave.Brave', 'brave'), @('Spotify.Spotify', 'spotify'),
         @('EpicGames.EpicGamesLauncher', 'epicgameslauncher'), @('Logitech.GHUB', 'lghub'), @('Mozilla.Firefox', 'firefox'),
         @('Google.Chrome', 'googlechrome'), @('Microsoft.PowerToys', 'powertoys'), @('Python.Python.3.12', 'python312'),

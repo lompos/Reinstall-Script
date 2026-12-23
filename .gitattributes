@@ -2,5 +2,3 @@
 *.bat         text eol=crlf
 LIESMICH.txt  text eol=crlf
 *.ps1         text eol=crlf
-# Die Liste des Nutzers bleibt byte-identisch
-programme.txt -text

@@ -3,9 +3,8 @@
     Baut Reinstall-Script-<Version>.zip fuer ein GitHub-Release.
 .DESCRIPTION
     Die ZIP enthaelt genau einen Ordner "Reinstall-Script\" mit Start.bat, Install.ps1,
-    programme.txt, LIESMICH.txt, VERSION.txt und lib\*.ps1. tests, docs, tools, .github,
+    LIESMICH.txt, VERSION.txt und lib\*.ps1. tests, docs, tools, .github,
     .git* und logs gehoeren nicht dazu.
-    programme.txt wird byte-genau kopiert (Standardliste des Release).
     Start.bat und LIESMICH.txt werden mit CRLF-Zeilenenden verpackt (cmd.exe braucht CRLF).
     Eintragsnamen verwenden Schraegstriche (System.IO.Compression statt Compress-Archive).
     Rueckgabe: Pfad der ZIP.
@@ -30,7 +29,7 @@ $SourceDir = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
 $rootName = 'Reinstall-Script'
 
 # Pflichtdateien pruefen (vor dem Anlegen der ZIP)
-$required = @('Start.bat', 'Install.ps1', 'programme.txt', 'LIESMICH.txt', 'lib\Engine.ps1')
+$required = @('Start.bat', 'Install.ps1', 'LIESMICH.txt', 'lib\Engine.ps1', 'lib\Programme.ps1', 'lib\Auswahl.ps1')
 $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $SourceDir $_) -PathType Leaf) })
 if ($missing.Count -gt 0) {
     throw ("Release kann nicht gebaut werden, Pflichtdatei(en) fehlen in '{0}': {1}" -f $SourceDir, ($missing -join ', '))
@@ -54,9 +53,7 @@ foreach ($f in 'Start.bat', 'LIESMICH.txt') {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $SourceDir $f))
     $items["$rootName/$f"] = ConvertTo-CrLfBytes $bytes
 }
-foreach ($f in 'Install.ps1', 'programme.txt') {
-    $items["$rootName/$f"] = [IO.File]::ReadAllBytes((Join-Path $SourceDir $f))
-}
+$items["$rootName/Install.ps1"] = [IO.File]::ReadAllBytes((Join-Path $SourceDir 'Install.ps1'))
 Get-ChildItem -LiteralPath (Join-Path $SourceDir 'lib') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object {
     $items["$rootName/lib/$($_.Name)"] = [IO.File]::ReadAllBytes($_.FullName)
 }

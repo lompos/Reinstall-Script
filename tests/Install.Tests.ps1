@@ -6,6 +6,8 @@ $script:RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $script:LibDir = Join-Path $script:RepoRoot 'lib'
 . "$script:LibDir\Common.ps1"
 . "$script:LibDir\ProgramList.ps1"
+. "$script:LibDir\Programme.ps1"
+. "$script:LibDir\Auswahl.ps1"
 . "$script:LibDir\Ui.ps1"
 . "$script:LibDir\Detect.ps1"
 . "$script:LibDir\Methods.ps1"
@@ -60,7 +62,7 @@ function Set-PhaseTestContext {
   $Script:InstallCtx = @{
     PrereqRows = (New-Object System.Collections.ArrayList); Plain = $true; DryRun = $true; Phase = 'Voraussetzungen'
     StartTime = $StartTime; Clock = [Diagnostics.Stopwatch]::StartNew()
-    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false
+    RuntimeKeys = @(); RuntimeRowIndex = -1; RuntimeActive = $false; Printed = @{}; RenderError = $false; WaitSince = $null; Title = 'Reinstall-Script'
   }
 }
 
@@ -90,7 +92,6 @@ Describe 'Invoke-Phase0: Startzeit nach dem Stellen der Uhr' {
 }
 
 Describe 'Invoke-ProgramPhase: Laufzeiten zuerst, Wiederholungen erst ganz am Ende' {
-  Mock Get-InstalledInventory { $null }
   Mock Wait-RetryPause { }
   Mock Write-Host { }
   function Invoke-Batch {
@@ -129,8 +130,103 @@ Describe 'Invoke-ProgramPhase: Laufzeiten zuerst, Wiederholungen erst ganz am En
   }
 }
 
+Describe 'Invoke-InventoryStep' {
+  Mock Write-Host { }
+  It 'setzt Erkanntes auf Bereits installiert und nennt die Anzahl' {
+    $ids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$ids.Add('Foo.Bar')
+    $script:Inv = [pscustomobject]@{ WingetIds = $ids; ArpNames = [string[]]@(); AppxNames = [string[]]@(); ChocoIds = $null }
+    Mock Get-InstalledInventory { $script:Inv }
+    $s = New-TestItems -Lines @('Foo.Bar', 'Baz.Baz')
+    Set-PhaseTestContext
+    Invoke-InventoryStep -State $s
+    $s.Items['foo.bar'].Status | Should Be 'Bereits installiert'
+    $s.Items['baz.baz'].Status | Should Be 'Wartend'
+    $Script:InstallCtx.PrereqRows[0].Message | Should Be '1 von 2 Programmen bereits installiert'
+  }
+  It 'nicht lesbar: Warnung, alle Programme bleiben auswählbar' {
+    Mock Get-InstalledInventory { $null }
+    $s = New-TestItems -Lines @('Foo.Bar')
+    Set-PhaseTestContext
+    Invoke-InventoryStep -State $s
+    $s.Items['foo.bar'].Status | Should Be 'Wartend'
+    $Script:InstallCtx.PrereqRows[0].Status | Should Be 'Manuell nötig'
+  }
+}
+
+Describe 'Invoke-SelectionPhase (Auswahl vor der Installation)' {
+  Mock Write-Host { }
+  $lines = 'A.Eins # Eins', 'B.Zwei # Zwei – mit Zusatz', 'C.Drei | winget:C.Drei | needs:vcredist', 'D.Da # Schon da'
+  function New-SelectionState {
+    $progs = @(foreach ($l in $lines) { ConvertFrom-ProgramLine $l })
+    $s = New-SyncState -Programs (@($progs) + @(Get-RuntimePrograms -Programs $progs)) -Tools @{} -Options @{ MaxAttempts = 3 }
+    $s.Items['d.da'].Status = 'Bereits installiert'
+    Set-PhaseTestContext
+    return @{ State = $s; Programs = $progs }
+  }
+  It 'Abgewähltes verschwindet überall, Installiertes und Ausgewähltes bleibt' {
+    Mock Invoke-ProgramSelection { @{ Action = 'Install'; Keys = [string[]]@('a.eins'); Via = 'Fenster' } }
+    $t = New-SelectionState
+    @($t.State.Items.Keys).Count | Should Be 5   # vier Programme und die Laufzeit, die Drei verlangt
+    $r = Invoke-SelectionPhase -State $t.State -Programs $t.Programs
+    $r.Cancelled | Should Be $false
+    $r.Deselected -join '|' | Should Be 'Zwei|C.Drei'
+    @($t.State.Items.Keys) -join '|' | Should Be 'a.eins|d.da'
+    @($r.Programs | ForEach-Object { $_.Key }) -join '|' | Should Be 'a.eins|d.da'
+    (Get-RunCounts -Items @($t.State.Items.Values)).Total | Should Be 2
+    @(Select-FailedPrograms -Items @($t.State.Items.Values) | ForEach-Object { $_.Key }) -join '|' | Should Be 'a.eins'
+    $Script:InstallCtx.PrereqRows[0].Message | Should Be '1 ausgewählt, 2 abgewählt'
+  }
+  It 'eine verlangte Laufzeit bleibt, wenn ihr Programm ausgewählt ist' {
+    Mock Invoke-ProgramSelection { @{ Action = 'Install'; Keys = [string[]]@('c.drei'); Via = 'Fenster' } }
+    $t = New-SelectionState
+    [void](Invoke-SelectionPhase -State $t.State -Programs $t.Programs)
+    @($t.State.Items.Keys).Count | Should Be 3
+  }
+  It 'Abbrechen: nichts wird verändert' {
+    Mock Invoke-ProgramSelection { @{ Action = 'Cancel'; Keys = [string[]]@(); Via = 'Fenster' } }
+    $t = New-SelectionState
+    (Invoke-SelectionPhase -State $t.State -Programs $t.Programs).Cancelled | Should Be $true
+    @($t.State.Items.Keys).Count | Should Be 5
+  }
+  It 'alles schon installiert (Schließen) ist kein Abbruch' {
+    Mock Invoke-ProgramSelection { @{ Action = 'Close'; Keys = [string[]]@(); Via = 'Fenster' } }
+    $t = New-SelectionState
+    foreach ($k in @($t.State.Items.Keys)) { $t.State.Items[$k].Status = 'Bereits installiert' }
+    $r = Invoke-SelectionPhase -State $t.State -Programs $t.Programs
+    $r.Cancelled | Should Be $false
+    @($r.Deselected).Count | Should Be 0
+    Get-InstallExitCode -Items @($t.State.Items.Values) -Aborted $false | Should Be 0
+  }
+  It 'die Wartezeit zählt nicht zur Laufzeit' {
+    Mock Invoke-ProgramSelection { Start-Sleep -Milliseconds 600; @{ Action = 'Cancel'; Keys = [string[]]@(); Via = 'Fenster' } }
+    $t = New-SelectionState
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void](Invoke-SelectionPhase -State $t.State -Programs $t.Programs)
+    (((Get-Date) - $Script:InstallCtx.StartTime).TotalMilliseconds -lt ($sw.ElapsedMilliseconds - 400)) | Should Be $true
+    $Script:InstallCtx.WaitSince | Should BeNullOrEmpty
+  }
+  It 'ohne Fenster und ohne sichtbare Konsole wird nicht gefragt, sondern klar abgebrochen' {
+    Mock Invoke-ProgramSelection { & $BeforeConsole }
+    $t = New-SelectionState
+    { Invoke-SelectionPhase -State $t.State -Programs $t.Programs } | Should Throw '-NoGui'
+  }
+}
+
 Describe 'Show-InstallScreen: Voraussetzungen nach Phase 0 nur noch kurz' {
-  Mock Write-Screen { $script:RowCount = @($PrereqRows).Count }
+  Mock Write-Screen { $script:RowCount = @($PrereqRows).Count; $script:Head = $Head }
+  It 'gibt Fortschritt, Laufzeit und Hinweis an die Anzeige' {
+    $s = New-TestItems -Lines @('Foo.Bar', 'Baz.Baz') -Status @{ 'foo.bar' = 'Erfolgreich'; 'baz.baz' = 'Wiederholung geplant' }
+    Set-PhaseTestContext -StartTime (Get-Date).AddMinutes(-5)
+    $Script:InstallCtx.Plain = $false; $Script:InstallCtx.Phase = 'Auswahl'; $Script:InstallCtx.WaitSince = $Script:InstallCtx.StartTime.AddSeconds(42)
+    Show-InstallScreen -State $s
+    '{0}|{1}|{2}|{3}' -f $script:Head.Title, $script:Head.Done, $script:Head.Total, $script:Head.Failed | Should Be 'Reinstall-Script|1|2|1'
+    $script:Head.Elapsed.TotalSeconds | Should Be 42   # steht, solange das Fenster wartet
+    $script:Head.Note | Should Be 'DryRun · Bitte im Fenster auswählen'
+    $s.Note = 'Wiederholung in 5 s'
+    Show-InstallScreen -State $s
+    $script:Head.Note | Should Be 'DryRun · Wiederholung in 5 s'
+  }
   It 'zeigt während der Prüfungen jede Zeile, danach die erledigten zusammengefasst' {
     $s = New-TestItems -Lines @('Foo.Bar')
     Set-PhaseTestContext
@@ -205,8 +301,8 @@ Describe 'Unblock-ScriptFiles' {
 
 Describe 'Resolve-ListFilePath' {
   It 'loest einen relativen Namen gegen den Script-Ordner auf' {
-    Resolve-ListFilePath -ListFile 'programme.txt' -ScriptDir 'C:\Users\Max\Desktop\Reinstall Script' |
-      Should Be 'C:\Users\Max\Desktop\Reinstall Script\programme.txt'
+    Resolve-ListFilePath -ListFile 'Programme_fehlgeschlagen.txt' -ScriptDir 'C:\Users\Max\Desktop\Reinstall Script' |
+      Should Be 'C:\Users\Max\Desktop\Reinstall Script\Programme_fehlgeschlagen.txt'
   }
   It 'loest .\ und Unterordner auf' {
     Resolve-ListFilePath -ListFile '.\listen\test.txt' -ScriptDir 'C:\A B' | Should Be 'C:\A B\listen\test.txt'
@@ -214,8 +310,8 @@ Describe 'Resolve-ListFilePath' {
   It 'laesst absolute Pfade unveraendert' {
     Resolve-ListFilePath -ListFile 'D:\Listen\meine liste.txt' -ScriptDir 'C:\A B' | Should Be 'D:\Listen\meine liste.txt'
   }
-  It 'nimmt programme.txt, wenn nichts angegeben ist' {
-    Resolve-ListFilePath -ListFile '' -ScriptDir 'C:\A B' | Should Be 'C:\A B\programme.txt'
+  It 'bleibt leer, wenn nichts angegeben ist (dann gilt die feste Liste)' {
+    foreach ($v in '', '  ', $null) { Resolve-ListFilePath -ListFile $v -ScriptDir 'C:\A B' | Should Be '' }
   }
 }
 
@@ -259,7 +355,7 @@ Describe 'ConvertTo-ArgumentToken' {
 
 Describe 'Get-ElevationArguments' {
   $sp = 'C:\Users\Max Mustermann\Desktop\Reinstall Script\Install.ps1'
-  $lf = 'C:\Users\Max Mustermann\Desktop\Reinstall Script\programme.txt'
+  $lf = 'C:\Users\Max Mustermann\Desktop\Reinstall Script\meine liste.txt'
 
   It 'startet ohne Profil, mit Bypass und -File in Anfuehrungszeichen' {
     $a = Get-ElevationArguments -ScriptPath $sp -ListFile $lf -MaxParallel 5 -Retries 2
@@ -278,20 +374,25 @@ Describe 'Get-ElevationArguments' {
     $b = Get-ElevationArguments -ScriptPath $sp -ListFile $lf -MaxParallel 5 -Retries 2 -SkipPrereq -DryRun
     $b | Should Match ' -SkipPrereq'
     $b | Should Match ' -DryRun'
+    $b | Should Not Match '-NoGui'
+    Get-ElevationArguments -ScriptPath $sp -NoGui | Should Match ' -NoGui$'
+  }
+  It 'ohne Liste kein -ListFile (sonst entfiele nach dem Neustart das Auswahlfenster)' {
+    Get-ElevationArguments -ScriptPath $sp -ListFile '' | Should Not Match 'ListFile'
   }
   It 'kommt in powershell.exe genau so an (Pfade mit Leerzeichen, Apostroph, $)' {
     $dir = Join-Path $TestDrive "Max's Ordner mit `$Geld"
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $probe = Join-Path $dir 'probe.ps1'
     $probeText = @'
-param([string]$ListFile, [int]$MaxParallel, [int]$Retries, [switch]$DryRun, [switch]$SkipPrereq)
-[Console]::Out.Write(('{0}|{1}|{2}|{3}|{4}' -f $ListFile, $MaxParallel, $Retries, [bool]$DryRun, [bool]$SkipPrereq))
+param([string]$ListFile, [int]$MaxParallel, [int]$Retries, [switch]$DryRun, [switch]$SkipPrereq, [switch]$NoGui)
+[Console]::Out.Write(('{0}|{1}|{2}|{3}|{4}|{5}' -f $ListFile, $MaxParallel, $Retries, [bool]$DryRun, [bool]$SkipPrereq, [bool]$NoGui))
 '@
     [IO.File]::WriteAllText($probe, $probeText, (New-Object Text.UTF8Encoding $true))
     $list = Join-Path $dir 'meine liste.txt'
-    $a = Get-ElevationArguments -ScriptPath $probe -ListFile $list -MaxParallel 4 -Retries 0 -SkipPrereq
+    $a = Get-ElevationArguments -ScriptPath $probe -ListFile $list -MaxParallel 4 -Retries 0 -SkipPrereq -NoGui
     $r = Invoke-TestProcess -FilePath $script:PsExe -Arguments $a -TimeoutSec 60
-    $r.Output.Trim() | Should Be ('{0}|4|0|False|True' -f $list)
+    $r.Output.Trim() | Should Be ('{0}|4|0|False|True|True' -f $list)
   }
 }
 
@@ -643,6 +744,17 @@ Describe 'Get-SummaryLines' {
     $t | Should Match 'Abbruch: Internet: Keine Internetverbindung'
     $t | Should Match 'System'
     $t | Should Not Match 'Bereits installiert \('
+  }
+  It 'nennt Abgewähltes und was selbst zu erledigen ist' {
+    $t = (@(Get-SummaryLines -Items $items -PrereqRows $prereq -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $true -Deselected @('Roblox', 'Spotify') -Notes @('AMD Chipset-Treiber -> amd.com')) | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match 'Abgewählt \(2\): Roblox, Spotify'
+    $t | Should Match 'selbst erledigen:\n  - AMD Chipset-Treiber -> amd\.com'
+    $text | Should Not Match 'Abgewählt|selbst erledigen'
+  }
+  It 'Abbrechen in der Auswahl: es wurde nichts installiert' {
+    $t = (@(Get-SummaryLines -Items $items -PrereqRows $prereq -RebootNeeded $false -DryRun $false -LogPath 'x' -ProgramsStarted $false -Cancelled $true -CancelText 'Abgebrochen in der Auswahl.') | ForEach-Object { $_.Text }) -join "`n"
+    $t | Should Match 'Abgebrochen in der Auswahl\.\nEs wurde kein Programm installiert\.'
+    $t | Should Not Match 'Strg\+C|Nicht bearbeitet'
   }
 }
 
@@ -1107,5 +1219,81 @@ function Test-InstallerBusy { return $null }
     $r.Output | Should Not Match 'Geplant \(DryRun\)'
     $r.Output | Should Not Match 'Inventar'
     Test-Path -LiteralPath (Join-Path $root 'Programme_fehlgeschlagen.txt') | Should Be $false
+  }
+}
+
+Describe 'Install.ps1 -DryRun mit fester Liste: Auswahl, Abbruch, ohne Rückfrage' {
+  # Drei Programme statt der 45, 7-Zip gilt als installiert. Statt des Fensters antwortet eine Attrappe (Umgebungsvariable
+  # RS_TEST_WAHL); ist sie leer, darf niemand gefragt werden.
+  $root = Join-Path $TestDrive 'Auswahl Test\Reinstall Script'
+  New-Item -ItemType Directory -Path (Join-Path $root 'lib') -Force | Out-Null
+  Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Install.ps1') -Destination $root
+  Copy-Item -Path (Join-Path $script:LibDir '*.ps1') -Destination (Join-Path $root 'lib')
+  $fake = @'
+function Find-WorkingWinget { return $null }
+function Get-BuiltInPrograms { ConvertTo-ProgramList -Lines @('# === Eins ===', '7zip.7zip   # 7-Zip', 'Foo.DoesNotExist   # Foo', '# === Zwei ===', 'Bar.DoesNotExist   # Bar') }
+function Get-InstalledInventory {
+  param($WingetPath, $ChocoPath, $ToolTimeoutSec)
+  Write-Host 'INVENTAR'
+  $ids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  [void]$ids.Add('7zip.7zip')
+  [pscustomobject]@{ WingetIds = $ids; ArpNames = [string[]]@(); AppxNames = [string[]]@(); ChocoIds = (New-Object 'Collections.Generic.HashSet[string]') }
+}
+function Test-InstallerBusy { return $null }
+if ($env:RS_TEST_WAHL) { function Test-InteractiveConsole { return $true } }
+function Invoke-ProgramSelection {
+  param($Entries, $OnTick, $BeforeConsole)
+  Write-Host ('GEFRAGT=' + ((@($Entries) | ForEach-Object { '{0}/{1}/{2}' -f $_.Name, $_.Category, $_.Installed }) -join ','))
+  if ($env:RS_TEST_WAHL -eq 'abbruch') { return @{ Action = 'Cancel'; Keys = [string[]]@(); Via = 'Fenster' } }
+  return @{ Action = 'Install'; Keys = [string[]]@($env:RS_TEST_WAHL); Via = 'Fenster' }
+}
+'@
+  [IO.File]::WriteAllText((Join-Path $root 'lib\zz_Fake.ps1'), $fake, (New-Object Text.UTF8Encoding $true))
+  $failed = Join-Path $root 'Programme_fehlgeschlagen.txt'
+  function Invoke-ChoiceRun {
+    param([string]$Choice, [string]$More = '')
+    $env:RS_TEST_WAHL = $Choice
+    try { Invoke-TestProcess -FilePath $script:PsExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -DryRun -SkipPrereq {1}' -f (Join-Path $root 'Install.ps1'), $More) -TimeoutSec 120 }
+    finally { $env:RS_TEST_WAHL = $null }
+  }
+
+  It 'nur Ausgewähltes ist geplant, das Inventar wird genau einmal gelesen, die Hinweise stehen am Ende' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r = Invoke-ChoiceRun -Choice 'foo.doesnotexist'
+    $r.ExitCode | Should Be 0
+    $r.Output | Should Match 'GEFRAGT=7-Zip/Eins/True,Foo/Eins/False,Bar/Zwei/False'
+    ([regex]::Matches($r.Output, '(?m)^INVENTAR')).Count | Should Be 1
+    $r.Output | Should Match 'Bereits installiert \(1\): 7-Zip'
+    $r.Output | Should Match 'Geplant \(DryRun\) \(1\): Foo'
+    $r.Output | Should Match 'Abgewählt \(1\): Bar'
+    $r.Output | Should Match 'NVIDIA App \+ Grafiktreiber'
+  }
+  It 'Abbrechen: Exit-Code 1, nichts geplant, eine alte Fehlerliste bleibt liegen' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    [IO.File]::WriteAllText($failed, 'alt')
+    $r = Invoke-ChoiceRun -Choice 'abbruch'
+    $r.ExitCode | Should Be 1
+    $r.Output | Should Match 'Abgebrochen in der Auswahl\.'
+    $r.Output | Should Match 'Es wurde kein Programm installiert\.'
+    $r.Output | Should Not Match 'Geplant \(DryRun\)|NVIDIA App'
+    [IO.File]::ReadAllText($failed) | Should Be 'alt'
+    Remove-Item -LiteralPath $failed
+  }
+  foreach ($case in @(@{ Name = '-NoGui'; Choice = 'foo.doesnotexist'; More = '-NoGui' }, @{ Name = 'umgeleitete Eingabe'; Choice = ''; More = '' })) {
+    It "$($case.Name): keine Frage, alles geplant, kein Hängen" {
+      if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+      $r = Invoke-ChoiceRun -Choice $case.Choice -More $case.More
+      $r.TimedOut | Should Be $false
+      $r.ExitCode | Should Be 0
+      $r.Output | Should Not Match 'GEFRAGT'
+      $r.Output | Should Match 'Geplant \(DryRun\) \(2\): Foo.*, Bar'
+    }
+  }
+  It '-ListFile: keine Frage und keine Hinweise' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    [IO.File]::WriteAllText((Join-Path $root 'Liste.txt'), "Foo.DoesNotExist`r`n")
+    $r = Invoke-ChoiceRun -Choice 'foo.doesnotexist' -More '-ListFile Liste.txt'
+    $r.ExitCode | Should Be 0
+    $r.Output | Should Not Match 'GEFRAGT|NVIDIA App'
   }
 }

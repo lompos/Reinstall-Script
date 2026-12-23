@@ -1,63 +1,134 @@
 ﻿. "$PSScriptRoot\..\lib\Common.ps1"
 . "$PSScriptRoot\..\lib\Ui.ps1"
 
-Describe 'Format-ProgressBar' {
-  It 'zeichnet 45 %' { Format-ProgressBar -Percent 45 -Width 10 | Should Be '[####------]  45%' }
-  It 'begrenzt auf 0..100' {
-    Format-ProgressBar -Percent 150 -Width 10 | Should Be '[##########] 100%'
-    Format-ProgressBar -Percent -5 -Width 10 | Should Be '[----------]   0%'
+function New-TestItem {
+  param([string]$Name, [string]$Status = 'Wartend', [int]$Progress = 0, [string]$Method = 'winget', [int]$Attempt = 1,
+    [string]$Message = '', [string]$Reason = '', [bool]$HandedOver = $false)
+  @{ Key = $Name; Name = $Name; Status = $Status; Progress = $Progress; Method = $Method; Attempt = $Attempt; MaxAttempts = 3
+     Message = $Message; Reason = $Reason; HandedOver = $HandedOver }
+}
+function New-TestHead {
+  param([int]$Done = 0, [int]$Total = 0, [int]$Failed = 0, [int]$Seconds = 0, [string]$Note = '')
+  @{ Title = 'Reinstall-Script 1.2.0'; Done = $Done; Total = $Total; Failed = $Failed; Elapsed = [TimeSpan]::FromSeconds($Seconds); Note = $Note }
+}
+function Get-Lines {
+  param($Items = @(), $PrereqRows = @(), $Head = (New-TestHead), [int]$Width = 119, [int]$Height = 60, [int]$Tick = 0, [hashtable]$Since = @{})
+  @(Get-ScreenLines -Head $Head -PrereqRows $PrereqRows -Items $Items -Width $Width -Height $Height -Tick $Tick -Since $Since)
+}
+function Get-Text { param($Lines) (@($Lines) | ForEach-Object { $_.Text }) -join "`n" }
+function Get-Section {
+  # Zeilen unter der Ueberschrift -Name bis zur naechsten Ueberschrift oder Leerzeile
+  param($Lines, [string]$Name)
+  $in = $false
+  foreach ($l in @($Lines)) {
+    if ($l.Text -match '^ ── ') { $in = $l.Text.StartsWith(" ── $Name"); continue }
+    if ($l.Text -eq '') { $in = $false }
+    if ($in) { $l }
   }
-  It 'rundet die gefuellten Zeichen ab' {
-    Format-ProgressBar -Percent 99 -Width 10 | Should Be '[#########-]  99%'
+}
+function Get-ColorOf {
+  # Farbziffer des ersten Zeichens von -Part in der Zeile
+  param($Line, [string]$Part)
+  [string]$Line.Colors[$Line.Text.IndexOf($Part)]
+}
+
+Describe 'Kopf: Titel, Laufzeit und Gesamtbalken' {
+  It 'Titel links weiß, Laufzeit rechts' {
+    $l = (Get-Lines -Head (New-TestHead -Seconds 462))[0]
+    $l.Text | Should Match '^ Reinstall-Script 1\.2\.0 +Laufzeit 00:07:42$'
+    $l.Text.Length | Should Be 118
+    Get-ColorOf $l 'Reinstall' | Should Be 'F'
+    Get-ColorOf $l 'Laufzeit' | Should Be '7'
+  }
+  It 'zählt Stunden über 24 weiter' {
+    (Get-Lines -Head (New-TestHead -Seconds 90000))[0].Text | Should Match 'Laufzeit 25:00:00$'
+  }
+  It 'Balken 70 breit, gefüllt grün, Rest dunkelgrau, Zahlen dahinter' {
+    $l = (Get-Lines -Head (New-TestHead -Done 18 -Total 42 -Failed 1 -Note 'DryRun | Inventar'))[1]
+    $l.Text | Should Match '^ ▄{70}  18 von 42 fertig   1 Fehler  DryRun \| Inventar$'
+    $l.Colors.Substring(1, 30) | Should Be ('A' * 30)
+    $l.Colors.Substring(31, 40) | Should Be ('8' * 40)
+    Get-ColorOf $l '18 von' | Should Be 'F'
+    Get-ColorOf $l '1 Fehler' | Should Be 'C'
+    Get-ColorOf $l 'DryRun' | Should Be '7'
+  }
+  It 'ohne Fehler steht kein Fehlerzähler da, mit dreien "3 Fehler"' {
+    (Get-Lines -Head (New-TestHead -Total 3))[1].Text | Should Not Match 'Fehler'
+    (Get-Lines -Head (New-TestHead -Total 3 -Failed 3))[1].Text | Should Match '3 Fehler'
+  }
+  It 'kommt mit 0 Programmen und bei 80 Zeichen zurecht' {
+    (Get-Lines)[1].Text | Should Match '0 von 0 fertig'
+    (Get-Lines -Head (New-TestHead -Done 18 -Total 42 -Failed 1 -Note 'DryRun | Inventar') -Width 79)[1].Text | Should Match '18 von 42 fertig   1 Fehler  DryRun \| Inventar$'
   }
 }
 
-Describe 'Format-Header' {
-  It 'formatiert Fortschritt, Fehler und Laufzeit' {
-    Format-Header -Done 12 -Total 50 -Failed 1 -Elapsed ([TimeSpan]::FromSeconds(271)) |
-      Should Be 'Fortschritt: 12 von 50 fertig | Fehler: 1 | Laufzeit: 00:04:31'
-  }
-  It 'haengt die Notiz an' {
-    Format-Header -Done 0 -Total 3 -Failed 0 -Elapsed ([TimeSpan]::Zero) -Note 'Wiederholung in 5 s' |
-      Should Be 'Fortschritt: 0 von 3 fertig | Fehler: 0 | Laufzeit: 00:00:00 | Wiederholung in 5 s'
-  }
-  It 'zaehlt Stunden ueber 24 weiter' {
-    Format-Header -Done 1 -Total 1 -Failed 0 -Elapsed ([TimeSpan]::FromHours(25)) | Should Match 'Laufzeit: 25:00:00$'
-  }
-}
+Describe 'Bereiche: jeder Status an seinem Platz' {
+  $items = @(
+    New-TestItem 'Alpha' 'Prüfe'
+    New-TestItem 'Bravo' 'Lädt herunter' 40
+    New-TestItem 'Charlie' 'Installiert gerade'
+    New-TestItem 'Delta' 'Wartend'
+    New-TestItem 'Echo' 'Lädt herunter' 100 -HandedOver $true
+    New-TestItem 'Foxtrot' 'Wiederholung geplant' -Message 'Fehlercode 1603'
+    New-TestItem 'Golf' 'Erfolgreich' 100
+    New-TestItem 'Hotel' 'Geplant (DryRun)' 100
+    New-TestItem 'India' 'Bereits installiert' 100
+    New-TestItem 'Juliett' 'Fehlgeschlagen' 100 -Reason 'Zeitüberschreitung' -Message 'andere Meldung'
+    New-TestItem 'Kilo' 'Manuell nötig' 100 -Message 'Manuell nötig: https://example.org'
+    New-TestItem 'VALORANT (EU) – bringt Riot Client + Vanguard mit' 'Wartend'
+  )
+  $lines = Get-Lines -Items $items -PrereqRows @(@{ Name = 'winget'; Status = 'Erfolgreich'; Message = '1.30' }, @{ Name = 'Neustart'; Status = 'Manuell nötig'; Message = 'ausstehend' })
+  $text = Get-Text $lines
 
-Describe 'Format-StatusRow' {
-  It 'hat genau die Breite und kürzt lange Namen' {
-    $i = @{ Name = 'Ein sehr sehr langer Programmname der nicht passt'; Status='Lädt herunter'; Progress=50; Method='winget'; Attempt=1; MaxAttempts=3 }
-    $r = Format-StatusRow -Item $i -Width 100
-    $r.Length | Should Be 100
-    $r | Should Match '…'
-    $r | Should Match 'winget'
-    $r | Should Match '1/3'
+  It 'Überschriften mit Anzahl und Zusatz, in fester Reihenfolge, durch Leerzeilen getrennt' {
+    $heads = @($lines | Where-Object { $_.Text -match '^ ── ' } | ForEach-Object { $_.Text })
+    $heads.Count | Should Be 4
+    $heads[0] | Should Match '^ ── Voraussetzungen ─+$'
+    $heads[1] | Should Match '^ ── Gerade aktiv \(3\) ─+ 1 Download, 1 Installation$'
+    $heads[2] | Should Match '^ ── Wartend \(4\) ─+ 1 schon geladen$'
+    $heads[3] | Should Match '^ ── Fertig \(5\) ─+ 1 installiert, 1 schon da, 1 fehlgeschlagen, 1 manuell, 1 geplant$'
+    for ($i = 2; $i -lt $lines.Count; $i++) { if ($lines[$i].Text -match '^ ── ') { $lines[$i - 1].Text | Should Be '' } }
+    foreach ($h in $heads) { ($h.Length -le 119) | Should Be $true }
   }
-  It 'passt bei kleiner Breite ebenfalls genau' {
-    $i = @{ Name = 'Git'; Status='Wartend'; Progress=0; Method=''; Attempt=0; MaxAttempts=3 }
-    (Format-StatusRow -Item $i -Width 40).Length | Should Be 40
+  It 'Voraussetzungen: Symbol, Name, Meldung' {
+    $p = @(Get-Section $lines 'Voraussetzungen')
+    $p[0].Text | Should Be ' √ winget: 1.30'
+    Get-ColorOf $p[0] '√' | Should Be 'A'
+    $p[1].Text | Should Be ' ! Neustart: ausstehend'
+    Get-ColorOf $p[1] 'Neustart' | Should Be 'E'
   }
-  It 'kommt mit fehlenden Feldern zurecht' {
-    (Format-StatusRow -Item @{ Name = 'X' } -Width 90).Length | Should Be 90
+  It 'Gerade aktiv: Installation zuerst, sonst Listenreihenfolge' {
+    $a = @(Get-Section $lines 'Gerade aktiv')
+    $a.Count | Should Be 3
+    $a[0].Text | Should Match '^ ► Charlie +Installiert +▄{26}'
+    $a[1].Text | Should Match '^ ► Alpha +Prüft +▄{26}'
+    $a[2].Text | Should Match '^ ► Bravo +Lädt +▄{26} +40 % +winget$'
   }
-  It 'zeigt die Meldung hinter dem Versuch' {
-    $i = @{ Name = 'Foo'; Status='Fehlgeschlagen'; Progress=0; Method='winget'; Attempt=3; MaxAttempts=3; Message='Timeout' }
-    Format-StatusRow -Item $i -Width 120 | Should Match '3/3\s+Timeout'
+  It 'Wartend: Wiederholung zuerst als eigene Zeile, dann das Raster mit (geladen) und Kurznamen' {
+    $w = @(Get-Section $lines 'Wartend')
+    $w[0].Text | Should Match '^ × Foxtrot +Fehlercode 1603, wird noch einmal versucht$'
+    Get-ColorOf $w[0] '×' | Should Be 'C'
+    $w[1].Text | Should Match '^ ○ Delta +○ Echo \(geladen\) +○ VALORANT \(EU\)$'
+    Get-ColorOf $w[1] '○' | Should Be '8'
+    $w.Count | Should Be 2
+    $text | Should Not Match 'Vanguard'
   }
-}
-
-Describe 'Geladen und in der Warteschlange: wartet, lädt nicht mehr' {
-  $wait = @{ Name = 'Foo'; Status = 'Lädt herunter'; HandedOver = $true; Progress = 100; Method = 'winget'; Attempt = 1; MaxAttempts = 3; Message = 'geladen, wartet auf Installation' }
-  $load = @{ Name = 'Bar'; Status = 'Lädt herunter'; HandedOver = $false; Progress = 40; Method = 'winget'; Attempt = 1; MaxAttempts = 3 }
-  It 'steht als Wartend da, sonst sieht es nach mehr als 5 Downloads gleichzeitig aus' {
-    Format-StatusRow -Item $wait -Width 120 | Should Match '^Foo\s+Wartend\s+\[#+\] 100%'
-    Format-StatusRow -Item $load -Width 120 | Should Match '^Bar\s+Lädt herunter\s'
-    @(Get-ScreenLines -Header 'h' -PrereqRows @() -Items @($wait) -Width 120 -Height 20)[-1].Color | Should Be ([ConsoleColor]::Gray)
+  It 'Fertig: Fehler und Handarbeit zuerst mit Grund, dann das Raster mit "schon da" zuletzt' {
+    $f = @(Get-Section $lines 'Fertig')
+    $f[0].Text | Should Match '^ × Juliett +Zeitüberschreitung$'
+    Get-ColorOf $f[0] '×' | Should Be 'C'
+    $f[1].Text | Should Match '^ ! Kilo +Manuell nötig: https://example.org$'
+    Get-ColorOf $f[1] '!' | Should Be '6'
+    $f[2].Text | Should Match '^ √ Golf +√ Hotel +√ 1 schon da$'
+    Get-ColorOf $f[2] '√' | Should Be 'A'
+    $f[2].Colors[$f[2].Text.IndexOf('√ Hotel')] | Should Be '3'
+    $f.Count | Should Be 3
+    $text | Should Not Match 'India'
   }
-  It 'macht in einem kleinen Fenster Platz für das, was wirklich läuft' {
-    (Select-VisibleRows -Items @($wait, $wait, $wait, $load) -MaxRows 2).Rows[0].Name | Should Be 'Bar'
+  It 'leere Bereiche fehlen' {
+    $t = Get-Text (Get-Lines -Items @(New-TestItem 'Alpha' 'Wartend'))
+    $t | Should Match '── Wartend \(1\)'
+    $t | Should Not Match 'Voraussetzungen|Gerade aktiv|Fertig \('
   }
 }
 
@@ -74,46 +145,6 @@ Describe 'Get-StatusColor' {
     }
   }
   It 'faellt bei unbekanntem Status auf Gray' { Get-StatusColor -Status 'Quatsch' | Should Be ([ConsoleColor]::Gray) }
-}
-
-Describe 'Select-VisibleRows' {
-  It 'zeigt alles, wenn es passt' { (Select-VisibleRows -Items @(@{Status='Wartend'},@{Status='Erfolgreich'}) -MaxRows 5).Hidden | Should Be 0 }
-  It 'bevorzugt aktive und fehlgeschlagene Zeilen' {
-    $items = @(1..20 | ForEach-Object { @{ Name="ok$_"; Status='Erfolgreich' } }) + @(@{Name='lade';Status='Lädt herunter'}, @{Name='kaputt';Status='Fehlgeschlagen'})
-    $v = Select-VisibleRows -Items $items -MaxRows 5
-    $v.Rows.Count | Should Be 4
-    $v.Hidden | Should Be 18
-    ($v.Rows | ForEach-Object { $_.Name }) -contains 'lade' | Should Be $true
-    ($v.Rows | ForEach-Object { $_.Name }) -contains 'kaputt' | Should Be $true
-  }
-  It 'behaelt die Reihenfolge der Liste bei' {
-    $items = @(
-      @{Name='a';Status='Erfolgreich'}, @{Name='b';Status='Wartend'}, @{Name='c';Status='Installiert gerade'},
-      @{Name='d';Status='Wartend'}, @{Name='e';Status='Fehlgeschlagen'}, @{Name='f';Status='Erfolgreich'}
-    )
-    $v = Select-VisibleRows -Items $items -MaxRows 4
-    ($v.Rows | ForEach-Object { $_.Name }) -join ',' | Should Be 'b,c,e'
-    $v.Hidden | Should Be 3
-  }
-  It 'ordnet aktiv vor Fehler vor Wartend vor fertig' {
-    $items = @(
-      @{Name='fertig';Status='Erfolgreich'}, @{Name='wartet';Status='Wartend'},
-      @{Name='fehler';Status='Fehlgeschlagen'}, @{Name='aktiv';Status='Prüfe'}, @{Name='retry';Status='Wiederholung geplant'}
-    )
-    $v = Select-VisibleRows -Items $items -MaxRows 4
-    ($v.Rows | ForEach-Object { $_.Name }) -join ',' | Should Be 'fehler,aktiv,retry'
-    $v.Hidden | Should Be 2
-  }
-  It 'liefert bei MaxRows 1 nur den Hinweis' {
-    $v = Select-VisibleRows -Items @(@{Status='Wartend'},@{Status='Wartend'}) -MaxRows 1
-    @($v.Rows).Count | Should Be 0
-    $v.Hidden | Should Be 2
-  }
-  It 'kommt mit leerer Liste zurecht' {
-    $v = Select-VisibleRows -Items @() -MaxRows 5
-    @($v.Rows).Count | Should Be 0
-    $v.Hidden | Should Be 0
-  }
 }
 
 Describe 'Compress-PrereqRows (Platz für die Programme)' {
@@ -133,42 +164,165 @@ Describe 'Compress-PrereqRows (Platz für die Programme)' {
   }
 }
 
-Describe 'Get-ScreenLines (50+ Programme, kleines Fenster)' {
-  $items = @(1..60 | ForEach-Object { @{ Key="k$_"; Name="Programm $_"; Status='Erfolgreich'; Progress=100; Method='winget'; Attempt=1; MaxAttempts=3; Message='' } })
-  $items[10].Status = 'Lädt herunter'
-  $items[11].Status = 'Installiert gerade'
-  $items[40].Status = 'Fehlgeschlagen'
-  $items[40].Message = 'Timeout'
-  $prereq = @(@{ Name='winget'; Status='Erfolgreich'; Message='1.9' }, @{ Name='Zeit'; Status='Bereits installiert'; Message='' })
-
-  It 'schreibt nie mehr Zeilen als Fensterhoehe - 1' {
-    foreach ($h in 3, 6, 10, 15, 30, 100) {
-      $lines = @(Get-ScreenLines -Header 'H' -PrereqRows $prereq -Items $items -Width 80 -Height $h)
-      ($lines.Count -le ($h - 1)) | Should Be $true
+Describe 'Balken und Laufanimation' {
+  It 'Lädt mit Stand: echter Balken und Prozent' {
+    $a = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Lädt herunter' 58)) 'Gerade aktiv')[0]
+    $at = $a.Text.IndexOf('▄')
+    $a.Colors.Substring($at, 26) | Should Be (('B' * 15) + ('8' * 11))
+    $a.Text | Should Match ' 58 % '
+  }
+  It 'Installiert mit Zwischenstand (winget lädt dabei noch): echter Balken' {
+    $a = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Installiert gerade' 50)) 'Gerade aktiv')[0]
+    $a.Colors.Substring($a.Text.IndexOf('▄'), 26) | Should Be (('E' * 13) + ('8' * 13))
+    $a.Text | Should Match ' 50 % '
+  }
+  It 'Installiert bei 0 oder 100: Animation und "seit m:ss", nie ein Prozentwert' {
+    foreach ($p in 0, 100) {
+      $items = @(New-TestItem 'Alpha' 'Installiert gerade' $p)
+      $a = @(Get-Section (Get-Lines -Items $items -Since @{ Alpha = [TimeSpan]::FromSeconds(102) }) 'Gerade aktiv')[0]
+      $a.Text | Should Match 'seit 1:42'
+      $a.Text | Should Not Match '%'
+      ($a.Colors.Substring($a.Text.IndexOf('▄'), 26) -replace '8') | Should Be 'EEEEE'
     }
   }
-  It 'schreibt nie breiter als die Breite' {
-    $lines = @(Get-ScreenLines -Header ('H' * 300) -PrereqRows $prereq -Items $items -Width 50 -Height 20)
-    foreach ($l in $lines) { ($l.Text.Length -le 50) | Should Be $true }
+  It 'Lädt ohne Stand und Prüft: Animation ohne 0 %' {
+    foreach ($s in 'Lädt herunter', 'Prüfe') {
+      $a = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' $s 0)) 'Gerade aktiv')[0]
+      $a.Text | Should Not Match '%'
+    }
   }
-  It 'zeigt aktive und fehlgeschlagene Zeilen sowie den Hinweis auf weitere' {
-    $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items $items -Width 120 -Height 12)
-    $text = ($lines | ForEach-Object { $_.Text }) -join "`n"
-    $text | Should Match 'Programm 11'
-    $text | Should Match 'Programm 12'
-    $text | Should Match 'Programm 41'
-    $text | Should Match '… \d+ weitere'
-    ($lines[$lines.Count - 1].Text) | Should Match '… \d+ weitere'
+  It 'der Tick ändert nur den Balken, der Block pendelt und bleibt 5 Zeichen lang' {
+    $items = @(New-TestItem 'Alpha' 'Installiert gerade' 0)
+    $first = Get-Lines -Items $items -Tick 0
+    $at = @(Get-Section $first 'Gerade aktiv')[0].Text.IndexOf('▄')
+    $seen = @{}
+    foreach ($t in 0..50) {
+      $l = Get-Lines -Items $items -Tick $t
+      Get-Text $l | Should Be (Get-Text $first)
+      $a = @(Get-Section $l 'Gerade aktiv')[0]
+      $bar = $a.Colors.Substring($at, 26)
+      $bar | Should Match '^8*E{5}8*$'
+      $seen[$bar.IndexOf('E')] = 1
+      $b = @(Get-Section $first 'Gerade aktiv')[0].Colors
+      $a.Colors.Remove($at, 26) | Should Be ($b.Remove($at, 26))
+    }
+    $seen.Count | Should Be 22
+  }
+  It 'Versuch erst ab dem zweiten, Meldung dahinter' {
+    $a = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Lädt herunter' 5)) 'Gerade aktiv')[0]
+    $a.Text | Should Not Match 'Versuch'
+    $b = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Lädt herunter' 5 -Attempt 2 -Message 'choco')) 'Gerade aktiv')[0]
+    $b.Text | Should Match 'winget +2\. Versuch +choco$'
+    Get-ColorOf $b '2. Versuch' | Should Be 'E'
+    $c = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Lädt herunter' 5 -Message ('x' * 100))) 'Gerade aktiv')[0]
+    $c.Text.Length | Should Be 119
+    $c.Text | Should Match 'x…$'
+  }
+}
+
+Describe 'Schmale Fenster' {
+  $item = New-TestItem 'Ein sehr sehr langer Programmname der nicht passt' 'Lädt herunter' 58 -Attempt 2 -Message 'eine lange Meldung dazu'
+  It 'bei 80 Zeichen bleiben Name, Status, Balken und Prozent' {
+    $a = @(Get-Section (Get-Lines -Items @($item) -Width 79) 'Gerade aktiv')[0]
+    $a.Text | Should Match '^ ► Ein sehr sehr langer Programm\w*…? +Lädt +▄{10,26} +58 %'
+    ($a.Text.Length -le 79) | Should Be $true
+  }
+  It 'zuerst fällt Methode und Meldung weg, dann schrumpft der Balken bis 10, dann der Name' {
+    $bars = foreach ($w in 119, 90, 70, 50) {
+      $a = @(Get-Section (Get-Lines -Items @($item) -Width $w) 'Gerade aktiv')[0]
+      @($a.Text.ToCharArray() | Where-Object { $_ -eq [char]0x2584 }).Count
+    }
+    $bars -join ',' | Should Be '26,26,10,10'
+  }
+  It 'setzt kein … hinter eine Zeile, die nur aus Leerzeichen herausragt' {
+    $a = @(Get-Section (Get-Lines -Items @(New-TestItem 'Alpha' 'Lädt herunter' 58) -Width 79) 'Gerade aktiv')[0]
+    $a.Text | Should Match '58 %$'
+  }
+  It 'Raster hat bei 80 Zeichen zwei Spalten' {
+    $items = @(1..4 | ForEach-Object { New-TestItem "P$_" })
+    @(Get-Section (Get-Lines -Items $items -Width 79) 'Wartend').Count | Should Be 2
+  }
+}
+
+Describe 'Höhe und Breite' {
+  $mix = @(
+    1..8 | ForEach-Object { New-TestItem "Aktiv$_" 'Lädt herunter' 10 }
+    1..20 | ForEach-Object { New-TestItem "Wartet$_" }
+    1..30 | ForEach-Object { New-TestItem "Fertig$_" 'Erfolgreich' 100 }
+    New-TestItem 'Nochmal' 'Wiederholung geplant' -Message 'x'
+    New-TestItem 'Kaputt' 'Fehlgeschlagen' -Reason 'Timeout'
+    New-TestItem 'Hand' 'Manuell nötig' -Reason 'Seite'
+  )
+  $pre = @(@{ Name = '9 erledigt'; Status = 'Erfolgreich'; Message = ('a, ' * 60) }, @{ Name = 'Neustart'; Status = 'Manuell nötig'; Message = 'ausstehend' })
+
+  It 'nie mehr als Höhe-1 Zeilen, nie breiter, je Zeichen genau eine Farbe, keine Exception' {
+    $bad = @()
+    foreach ($w in 10, 11, 20, 29, 30, 40, 50, 63, 79, 80, 100, 119, 120, 200, 300) {
+      foreach ($h in 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 20, 25, 29, 30, 40, 100) {
+        $lines = @(Get-Lines -Items $mix -PrereqRows $pre -Width $w -Height $h -Head (New-TestHead -Done 33 -Total 61 -Failed 3 -Note 'DryRun | Wiederholung in 30 s'))
+        if ($lines.Count -gt $h - 1) { $bad += "$w x $h Zeilen $($lines.Count)" }
+        foreach ($l in $lines) {
+          if ($l.Text.Length -gt $w -or $l.Text.Length -ne $l.Colors.Length -or $l.Colors -notmatch '^[0-9A-F]*$') { $bad += "$w x ${h}: $($l.Text)" }
+        }
+      }
+    }
+    $bad.Count | Should Be 0
+  }
+  It 'spart zuerst im Raster Fertig: letzter Eintrag "… n weitere"' {
+    $t = Get-Text (Get-Lines -Items $mix -PrereqRows $pre -Height 30)
+    $t | Should Match '√ Fertig1 '
+    $t | Should Match '… \d+ weitere'
+    foreach ($i in 1..20) { $t | Should Match "○ Wartet$i\b" }
+    $shown = [regex]::Matches($t, '√ Fertig\d+').Count
+    [int][regex]::Match($t, '… (\d+) weitere').Groups[1].Value | Should Be (30 - $shown)
+  }
+  It 'Laufendes und Fehler bleiben am längsten' {
+    $t = Get-Text (Get-Lines -Items $mix -PrereqRows $pre -Height 20)
+    foreach ($n in 'Aktiv1', 'Aktiv8', 'Nochmal', 'Kaputt', 'Hand') { $t | Should Match $n }
+  }
+  It 'lässt bei Platznot Voraussetzungen ohne Warnung weg, die Warnung bleibt' {
+    $t = Get-Text (Get-Lines -Items $mix -PrereqRows $pre -Height 21)
+    $t | Should Not Match '9 erledigt'
+    $t | Should Match 'Neustart'
   }
   It 'zeigt alles ohne Hinweis, wenn es passt' {
-    $few = @($items[0..2])
-    $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items $few -Width 120 -Height 40)
-    (($lines | ForEach-Object { $_.Text }) -join "`n") | Should Not Match 'weitere'
+    Get-Text (Get-Lines -Items @($mix[0..10]) -Height 40) | Should Not Match 'weitere'
   }
-  It 'faerbt Zeilen nach Status' {
-    $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items @($items[40]) -Width 120 -Height 40)
-    $row = $lines | Where-Object { $_.Text -match 'Programm 41' }
-    $row.Color | Should Be ([ConsoleColor]::Red)
+  It '45 Programme passen bei 119x29 ohne "… weitere" (jede Verteilung von Wartend und Fertig)' {
+    $prereq = @(@{ Name = '9 erledigt'; Status = 'Erfolgreich'; Message = 'System' }, @{ Name = 'Neustart'; Status = 'Manuell nötig'; Message = 'ausstehend' })
+    foreach ($done in 0..38) {
+      $items = @(
+        1..6 | ForEach-Object { New-TestItem "A$_" 'Lädt herunter' 10 }
+        New-TestItem 'R1' 'Wiederholung geplant' -Message 'x'
+        if ($done -gt 0) { 1..$done | ForEach-Object { New-TestItem "D$_" 'Erfolgreich' } }
+        if ($done -lt 38) { 1..(38 - $done) | ForEach-Object { New-TestItem "W$_" } }
+      )
+      $items.Count | Should Be 45
+      $t = Get-Text (Get-Lines -Items $items -PrereqRows $prereq -Height 29)
+      $t | Should Not Match 'weitere'
+      $missing = @($items | Where-Object { $t -notmatch ('\b' + $_.Name + '\b') })
+      "$done fehlen: $($missing.Count)" | Should Be "$done fehlen: 0"
+    }
+  }
+}
+
+Describe 'Rasterschrift der alten Konsole' {
+  It 'ersetzt die Zeichen, die dort fehlen, ohne die Länge zu ändern' {
+    $items = @(
+      New-TestItem 'Alpha' 'Lädt herunter' 50; New-TestItem ('n' * 60); New-TestItem 'Golf' 'Erfolgreich'
+    )
+    $items[2].Message = 'a·b'
+    $pre = @(@{ Name = 'winget'; Status = 'Erfolgreich'; Message = 'a · b' })
+    $normal = Get-Lines -Items $items -PrereqRows $pre
+    $Script:ScreenRaster = $true
+    try { $raster = Get-Lines -Items $items -PrereqRows $pre } finally { $Script:ScreenRaster = $false }
+    Get-Text $normal | Should Match '√'
+    Get-Text $normal | Should Match '►'
+    Get-Text $normal | Should Match '○'
+    Get-Text $normal | Should Match '…'
+    Get-Text $raster | Should Not Match '[√►○…·]'
+    Get-Text $raster | Should Match 'a - b'
+    for ($i = 0; $i -lt $normal.Count; $i++) { $raster[$i].Text.Length | Should Be $normal[$i].Text.Length }
   }
 }
 
@@ -179,76 +333,123 @@ Describe 'Write-Screen: ein Bild, ein Schreibvorgang' {
   Mock Get-ScreenWindow { $script:Win }
   Mock Write-ScreenBlock { [void]$script:Blocks.Add(@{ Top = $Top; Rows = $Rows; Colors = $Colors }); $true }
   Mock Clear-Host { }
-  function New-TestRows { param([int]$Count) 1..$Count | ForEach-Object { @{ Key = "k$_"; Name = "Programm $_"; Status = 'Wartend'; Progress = 0; Method = ''; Attempt = 1; MaxAttempts = 3; Message = '' } } }
+  $head = New-TestHead
+  function New-TestRows { param([int]$Count) 1..$Count | ForEach-Object { New-TestItem "Programm $_" } }
 
   It 'alle geänderten Zeilen in einem Aufruf, Unverändertes gar nicht' {
     $items = @(New-TestRows 10)
     $script:Blocks.Clear(); Initialize-Screen
-    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    Write-Screen -Head $head -PrereqRows @() -Items $items
     $script:Blocks.Count | Should Be 1
-    $lines = @(Get-ScreenLines -Header 'H' -PrereqRows @() -Items $items -Width 99 -Height 30)
+    $lines = Get-Lines -Head $head -Items $items -Width 99 -Height 30
     $script:Blocks[0].Top | Should Be 5
     $script:Blocks[0].Rows.Count | Should Be $lines.Count
     @($script:Blocks[0].Rows | Where-Object { $_.Length -ne 99 }).Count | Should Be 0   # letzte Spalte bleibt frei
+    @($script:Blocks[0].Colors | Where-Object { $_.Length -ne 99 }).Count | Should Be 0
 
-    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    Write-Screen -Head $head -PrereqRows @() -Items $items
     $script:Blocks.Count | Should Be 1
 
-    $items[3].Status = 'Erfolgreich'
-    Write-Screen -Header 'H' -PrereqRows @() -Items $items
+    $items[9].Name = 'Neu'
+    Write-Screen -Head $head -PrereqRows @() -Items $items
     $script:Blocks.Count | Should Be 2
     $script:Blocks[1].Rows.Count | Should Be 1
-    $script:Blocks[1].Rows[0] | Should Match '^Programm 4 '
-    $script:Blocks[1].Colors[0] | Should Be ([ConsoleColor]::Green)
-    $script:Blocks[1].Top | Should Be (5 + [array]::IndexOf(@($lines | ForEach-Object { $_.Text -match '^Programm 4 ' }), $true))
+    $script:Blocks[1].Rows[0] | Should Match 'Neu'
+    $script:Blocks[1].Top | Should Be (5 + $lines.Count - 1)
+  }
+  It 'eine reine Farbänderung (Animation) wird geschrieben' {
+    $items = @(New-TestItem 'Alpha' 'Installiert gerade')
+    $script:Blocks.Clear(); Initialize-Screen
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    Start-Sleep -Milliseconds 450
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    $script:Blocks.Count | Should Be 2
+    $script:Blocks[1].Rows.Count | Should Be 1
+  }
+  It 'merkt sich je Programm, seit wann der Status gilt; Initialize-Screen setzt zurück' {
+    $items = @(New-TestItem 'Alpha' 'Installiert gerade')
+    $script:Blocks.Clear(); Initialize-Screen
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    ($script:Blocks[0].Rows -join '') | Should Match 'seit 0:00'
+    Start-Sleep -Milliseconds 1100
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    ($script:Blocks[1].Rows -join '') | Should Match 'seit 0:01'
+    Initialize-Screen
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    ($script:Blocks[2].Rows -join '') | Should Match 'seit 0:00'
   }
   It 'werden es weniger Zeilen, werden die alten geleert' {
-    $items = @(New-TestRows 10)
+    $items = @(New-TestRows 20)
     $script:Blocks.Clear(); Initialize-Screen
-    Write-Screen -Header 'H' -PrereqRows @() -Items $items
-    Write-Screen -Header 'H' -PrereqRows @() -Items @($items[0..6])
+    Write-Screen -Head $head -PrereqRows @() -Items $items
+    $before = $script:Blocks[0].Rows.Count
+    Write-Screen -Head $head -PrereqRows @() -Items @($items[0..2])
     $script:Blocks.Count | Should Be 2
-    $script:Blocks[1].Rows.Count | Should Be 3
-    ($script:Blocks[1].Rows -join '').Trim() | Should Be ''
+    $last = $script:Blocks[1].Rows[$script:Blocks[1].Rows.Count - 1]
+    $last.Trim() | Should Be ''
+    ($script:Blocks[1].Top + $script:Blocks[1].Rows.Count) | Should Be (5 + $before)
   }
   It 'die letzte Fensterzeile bleibt frei' {
     $script:Win = @{ Width = 100; Height = 12; Top = 0; Attributes = 7 }
     $script:Blocks.Clear(); Initialize-Screen
-    Write-Screen -Header 'H' -PrereqRows @() -Items @(New-TestRows 60)
+    Write-Screen -Head $head -PrereqRows @() -Items @(New-TestRows 60)
     $script:Blocks.Count | Should Be 1
     ($script:Blocks[0].Rows.Count -le 11) | Should Be $true
   }
 }
 
 Describe 'Write-Screen in einem echten Konsolenfenster' {
-  # Verstecktes Fenster: zwei Bilder zeichnen und den Inhalt samt Farben zurücklesen
+  # Verstecktes Fenster: zwei Bilder zeichnen und Zeichen für Zeichen samt Farbe zurücklesen
   $code = @'
 param([string]$Lib, [string]$Out, [string]$Mode)
 try {
   . (Join-Path $Lib 'Common.ps1'); . (Join-Path $Lib 'Ui.ps1')
   [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false   # wie Install.ps1
   $block = ${function:Write-ScreenBlock}; $used = @()
-  function Write-ScreenBlock { if ($Mode -eq 'zeilenweise') { return $false }; $r = & $block @args; $script:used += $r; return $r }
-  $items = @(1..14 | ForEach-Object { @{ Key = "k$_"; Name = "Programm $_ äöüß – …"; Status = 'Wartend'; Progress = 0; Method = 'winget'; Attempt = 1; MaxAttempts = 3; Message = '' } })
+  function Write-ScreenBlock { param($Top, $Rows, $Colors, $Attributes) if ($Mode -eq 'zeilenweise') { return $false }; $r = & $block @PSBoundParameters; $script:used += $r; return $r }
+  $lines = ${function:Get-ScreenLines}; $script:last = @()
+  function Get-ScreenLines { param($Head, $PrereqRows, $Items, $Width, $Height, $Tick, $Since) $script:last = @(& $lines @PSBoundParameters); $script:last }
+  function New-Item2 { param($n, $s, $p, $msg) @{ Key = $n; Name = $n; Status = $s; Progress = $p; Method = 'winget'; Attempt = 2; MaxAttempts = 3; Message = $msg; Reason = ''; HandedOver = $false } }
+  $items = @(
+    New-Item2 'Lädt äöüß' 'Lädt herunter' 40 'a · b'
+    New-Item2 'Installiert ÄÖÜ' 'Installiert gerade' 0 ''
+    New-Item2 ('Sehr langer Name ' * 4) 'Wartend' 0 ''
+    New-Item2 'Nochmal' 'Wiederholung geplant' 0 'Fehlercode 1603'
+    New-Item2 'Fertig' 'Erfolgreich' 100 ''
+    New-Item2 'Probe' 'Geplant (DryRun)' 100 ''
+    New-Item2 'Danach' 'Wartend' 0 ''
+    New-Item2 'Hand' 'Manuell nötig' 100 'Seite öffnen'
+  )
+  $pre = @(@{ Name = 'Neustart'; Status = 'Manuell nötig'; Message = 'ausstehend' })
+  $head = @{ Title = 'Bild 1'; Done = 3; Total = 7; Failed = 2; Elapsed = [TimeSpan]::FromSeconds(62); Note = 'DryRun · Test' }
+  if ($Mode -eq 'zeilenweise') { [Console]::WindowWidth = 100 }   # nicht überall ist das Fenster 120 breit
   Initialize-Screen
-  Write-Screen -Header 'Bild 1' -PrereqRows @() -Items $items
-  $items[2].Status = 'Erfolgreich'; $items[2].Progress = 100; $items[5].Status = 'Fehlgeschlagen'
-  Write-Screen -Header 'Bild 2' -PrereqRows @() -Items @($items[0..9])
+  if (-not [ReinstallScript.Screen2]::GetFontName()) { throw 'Schriftname nicht lesbar' }
+  $Script:ScreenRaster = $false
+  Write-Screen -Head $head -PrereqRows $pre -Items $items
+  $head.Title = 'Bild 2'; $items[2].Status = 'Erfolgreich'; $items[3].Status = 'Fehlgeschlagen'
+  Write-Screen -Head $head -PrereqRows @() -Items $items
+  $want = $script:last
   $w = [Console]::WindowWidth; $h = [Console]::WindowHeight; $top = [Console]::WindowTop
-  $want = @(Get-ScreenLines -Header 'Bild 2' -PrereqRows @() -Items @($items[0..9]) -Width ($w - 1) -Height $h)
-  $cells = $Host.UI.RawUI.GetBufferContents((New-Object Management.Automation.Host.Rectangle 0, $top, ($w - 1), ($top + 19)))
+  $cells = $Host.UI.RawUI.GetBufferContents((New-Object Management.Automation.Host.Rectangle 0, $top, ($w - 1), ($top + $h - 2)))
   $bad = @()
   if ($Mode -ne 'zeilenweise' -and ($used -join ',') -ne 'True,True') { $bad += 'Block-Aufrufe: ' + ($used -join ',') }
-  for ($r = 0; $r -lt 20; $r++) {
-    $text = ''; $colors = @{}
-    for ($c = 0; $c -lt $w; $c++) { $text += $cells[$r, $c].Character; if ($cells[$r, $c].Character -ne ' ') { $colors[[string]$cells[$r, $c].ForegroundColor] = 1 } }
-    $exp = ''; $col = ''
-    if ($r -lt $want.Count) { $exp = $want[$r].Text.TrimEnd(); $col = [string]$want[$r].Color }
+  if ($want.Count -lt 12) { $bad += "nur $($want.Count) Zeilen ($w x $h)" }
+  $all = ($want | ForEach-Object { $_.Text }) -join ''
+  foreach ($code in 0x2500, 0x2584, 0x221A, 0xD7, 0x25BA, 0x25CB, 0x2026, 0xB7, 0xE4) { if ($all.IndexOf([char]$code) -lt 0) { $bad += 'Zeichen fehlt im Bild: {0:X4}' -f $code } }
+  for ($r = 0; $r -lt $h - 1; $r++) {
+    $text = ''; $col = ''
+    $exp = ''; $expCol = ''
+    if ($r -lt $want.Count) { $exp = $want[$r].Text; $expCol = $want[$r].Colors }
+    for ($c = 0; $c -lt $w; $c++) {
+      $ch = $cells[$r, $c].Character; $text += $ch
+      if ($c -lt $exp.Length -and $exp[$c] -ne ' ') { $col += '{0:X}' -f [int]$cells[$r, $c].ForegroundColor } elseif ($c -lt $exp.Length) { $col += $expCol[$c] }
+    }
     if ($text.TrimEnd() -cne $exp) { $bad += "Zeile ${r}: '$($text.TrimEnd())' statt '$exp'" }
-    if ($exp -and (@($colors.Keys) -join ',') -ne $col) { $bad += "Zeile ${r}: Farbe $(@($colors.Keys) -join ',') statt $col" }
+    if ($col -cne $expCol) { $bad += "Zeile ${r}: Farben $col statt $expCol" }
   }
   $res = if ($bad.Count) { $bad -join '; ' } else { 'ok' }
-} catch { $res = 'Fehler: ' + $_ }
+} catch { $res = 'Fehler: ' + $_ + ' ' + $_.InvocationInfo.PositionMessage }
 [IO.File]::WriteAllText($Out, $res)
 '@
   $inner = Join-Path $TestDrive 'fenster.ps1'
@@ -266,11 +467,12 @@ try {
 
 Describe 'Write-Screen / Initialize-Screen / Restore-Screen' {
   It 'wirft nicht, auch ohne echte Konsole oder bei kleinem Fenster' {
-    $items = @(1..60 | ForEach-Object { @{ Key="k$_"; Name="Programm $_"; Status='Wartend'; Progress=0; Method=''; Attempt=0; MaxAttempts=3; Message='' } })
+    $items = @(1..60 | ForEach-Object { New-TestItem "Programm $_" })
     { Initialize-Screen } | Should Not Throw
-    { Write-Screen -Header 'Test' -PrereqRows @(@{ Name='x'; Status='Erfolgreich'; Message='' }) -Items $items } | Should Not Throw
+    { Write-Screen -Head (New-TestHead) -PrereqRows @(@{ Name = 'x'; Status = 'Erfolgreich'; Message = '' }) -Items $items } | Should Not Throw
     $items[3].Status = 'Fehlgeschlagen'
-    { Write-Screen -Header 'Test 2' -PrereqRows @() -Items $items } | Should Not Throw
+    { Write-Screen -Head (New-TestHead) -PrereqRows @() -Items $items } | Should Not Throw
+    { Write-Screen -Head @{} -PrereqRows $null -Items @($null) } | Should Not Throw
     { Restore-Screen } | Should Not Throw
   }
 }

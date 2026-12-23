@@ -1,12 +1,14 @@
-# Programmliste für die Neuinstallation
-# Ausgelesen am 20.12.2026 von diesem PC.
+﻿# Programme.ps1 - die feste Programmliste. Nur hier ändern, alles andere liest von hier.
 #
 # So funktioniert die Liste:
-# - Eine Zeile = ein Programm. Links steht die winget-ID, rechts nach dem # der Name.
-# - Programm nicht mehr gewollt? Zeile löschen oder ein # davorsetzen.
-# - Neues Programm? ID suchen mit:  winget search <Name>   und hier eintragen.
-# - Zeilen, die mit # anfangen, werden ignoriert.
+# - Eine Zeile = ein Programm. Links steht die winget-ID, rechts nach dem # der Name (so steht er im Auswahlfenster).
+# - Programm nie mehr gewollt? Zeile löschen. Nur dieses Mal nicht? Im Fenster abwählen.
+# - Neues Programm? ID suchen mit:  winget search <Name>   und unter der passenden Überschrift eintragen.
+# - "# === Name ===" ist eine Überschrift (Kategorie im Fenster). Andere Zeilen, die mit # anfangen, werden ignoriert.
+# - Die Zeilen mit @' und '@ nicht verändern.
+# Erweitert:  Name | winget:ID | choco:Paket | url:https://... | args:/S | needs:vcredist | sha256:...
 
+$Script:ProgrammListe = @'
 # === Browser & Kommunikation ===
 Brave.Brave                         # Brave
 Discord.Discord                     # Discord
@@ -63,11 +65,12 @@ Microsoft.VSTOR                     # Visual Studio Tools for Office Runtime
 Nvidia.PhysX                        # NVIDIA PhysX
 CreativeTechnology.OpenAL           # OpenAL (Spiele-Audio)
 EpicGames.EpicOnlineServices        # Epic Online Services
+'@
 
-# =====================================================================
-# NICHT über winget verfügbar – nach der Installation selbst erledigen:
-# =====================================================================
-# - NVIDIA App + Grafiktreiber   -> nvidia.com/de-de/software/nvidia-app/
-# - AMD Chipset-Treiber          -> amd.com (Support > Chipsets > dein Mainboard-Chipsatz)
-# - Realtek Audio- und LAN-Treiber -> Support-Seite deines Mainboard-Herstellers
-# - Steam-Spiele (Bloons TD 6, Rust, Wallpaper Engine) -> in Steam neu installieren
+# Gibt es nicht über winget: Diese Hinweise stehen am Ende der Zusammenfassung.
+$Script:ProgrammHinweise = @(
+  'NVIDIA App + Grafiktreiber -> nvidia.com/de-de/software/nvidia-app/'
+  'AMD Chipset-Treiber -> amd.com (Support > Chipsets > dein Mainboard-Chipsatz)'
+  'Realtek Audio- und LAN-Treiber -> Support-Seite deines Mainboard-Herstellers'
+  'Steam-Spiele (Bloons TD 6, Rust, Wallpaper Engine) -> in Steam neu installieren'
+)

@@ -76,7 +76,7 @@ jobs:
           # ("<Version>" als HTML-Tag, "====" als Ueberschrift). LIESMICH.txt bleibt unveraendert in der ZIP.
           $notes = Join-Path $env:RUNNER_TEMP 'release-notes.txt'
           $lines = @(
-            'Reinstall-Script: installiert die Programme aus programme.txt auf einem frischen Windows.',
+            'Reinstall-Script: installiert deine Programme auf einem frischen Windows.',
             '',
             'ZIP herunterladen -> Rechtsklick -> Alle extrahieren -> Start.bat doppelklicken.',
             '',
