@@ -5,6 +5,12 @@
 $Script:StatusTerminal = @('Erfolgreich', 'Bereits installiert', 'Fehlgeschlagen', 'Manuell nötig', 'Geplant (DryRun)')
 $Script:StatusActive   = @('Prüfe', 'Lädt herunter', 'Installiert gerade')
 
+function Get-ShortName {
+  # Name fuer Anzeige und Fenster: ohne den Zusatz hinter " – " (VALORANT (EU) – bringt Riot Client + Vanguard mit)
+  param([AllowNull()][AllowEmptyString()][string]$Name)
+  return (([string]$Name) -split ' – ', 2)[0].Trim()
+}
+
 # ---------------------------------------------------------------- Log
 
 function Initialize-Log {
