@@ -1392,6 +1392,9 @@ Describe 'Remove-EngineItemDir' {
 
 Describe 'Remove-OldWorkDirs (Reste eines abgewürgten Laufs)' {
   $root = Join-Path $TestDrive 'ReinstallScript'
+  $script:Tasks = @(); $script:TasksRemoved = New-Object System.Collections.ArrayList
+  Mock Get-ScheduledTask { $script:Tasks }
+  Mock Unregister-ScheduledTask { [void]$script:TasksRemoved.Add([string]$TaskName) }
   function New-Rest {
     foreach ($n in '20261222_101010', ('limited-' + 'a' * 32), ('prereq-' + 'b' * 32), 'Fotos') {
       New-Item -ItemType Directory -Path (Join-Path $root "$n\foo\winget") -Force | Out-Null
@@ -1406,6 +1409,21 @@ Describe 'Remove-OldWorkDirs (Reste eines abgewürgten Laufs)' {
       @(Get-ChildItem -LiteralPath $root | ForEach-Object { $_.Name }) -join ',' | Should Be 'Fotos'
     }
     It 'kommt ohne Ordner zurecht' { { Remove-OldWorkDirs -Root (Join-Path $TestDrive 'gibt es nicht') } | Should Not Throw }
+    It 'entfernt auch die geplante Aufgabe des alten Laufs' {
+      New-Rest
+      $script:Tasks = @([pscustomobject]@{ TaskName = 'ReinstallScript-' + 'a' * 32; State = 'Ready' }); $script:TasksRemoved.Clear()
+      Remove-OldWorkDirs -Root $root
+      $script:TasksRemoved -join ',' | Should Be ('ReinstallScript-' + 'a' * 32)
+      Assert-MockCalled Get-ScheduledTask -Scope It -ParameterFilter { "$TaskName" -eq 'ReinstallScript-*' }
+    }
+    It 'läuft die Aufgabe noch, installiert der alte Lauf noch: alles bleibt' {
+      New-Rest
+      $script:Tasks = @([pscustomobject]@{ TaskName = 'ReinstallScript-' + 'a' * 32; State = 'Running' }); $script:TasksRemoved.Clear()
+      Remove-OldWorkDirs -Root $root
+      @(Get-ChildItem -LiteralPath $root).Count | Should Be 4
+      $script:TasksRemoved.Count | Should Be 0
+      $script:Tasks = @()
+    }
   }
   Context 'ein Installer des alten Laufs arbeitet noch' {
     Mock Test-InstallerBusy { 'setup' }
@@ -1414,6 +1432,30 @@ Describe 'Remove-OldWorkDirs (Reste eines abgewürgten Laufs)' {
       Remove-OldWorkDirs -Root $root
       @(Get-ChildItem -LiteralPath $root).Count | Should Be 4
     }
+  }
+}
+
+Describe 'Stop-EngineLimitedUserTasks (Strg+C während einer Installation als normaler Benutzer)' {
+  It 'beendet den Wrapper samt winget und Installer und entfernt die Aufgabe' {
+    $id = [guid]::NewGuid().ToString('N'); $marker = 'LimitedStop' + $PID
+    $dir = Join-Path $TestDrive ('ReinstallScript\limited-' + $id)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dir 'run.ps1'), "cmd.exe /c waitfor.exe /T 60 $marker")
+    $script:Wrapper = Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}\run.ps1"' -f $dir) -WindowStyle Hidden -PassThru
+    $script:StopTask = [pscustomobject]@{ TaskName = 'ReinstallScript-' + $id }; $script:Unregistered = @()
+    Mock Get-ScheduledTask { $script:StopTask }
+    Mock Stop-ScheduledTask { if (-not $script:Wrapper.HasExited) { $script:Wrapper.Kill(); $script:Wrapper.WaitForExit() } }   # wie Windows: nur der Wrapper
+    Mock Unregister-ScheduledTask { $script:Unregistered += $TaskName }
+    $find = { @(Get-CimInstance Win32_Process -Filter "Name='waitfor.exe'" | Where-Object { $_.CommandLine -like "*$marker*" }) }
+    try {
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      while (@(& $find).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 300 }
+      @(& $find).Count | Should Be 1
+      Stop-EngineLimitedUserTasks
+      @(& $find).Count | Should Be 0
+      $script:Wrapper.HasExited | Should Be $true
+      $script:Unregistered -join ',' | Should Be ('ReinstallScript-' + $id)
+    } finally { & $find | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
   }
 }
 

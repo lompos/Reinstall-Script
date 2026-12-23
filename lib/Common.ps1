@@ -203,6 +203,9 @@ function New-LimitedUserWrapperScript {
     'try {',
     ("  `$sp = @{{ FilePath = {0}; PassThru = `$true }}" -f (& $q $FilePath)),
     $(if ($Arguments) { ("  `$sp.ArgumentList = {0}" -f (& $q $Arguments)) } else { '' }),
+    # winget teilt sich die versteckte Konsole des Wrappers. In einem eigenen Fenster hielte ein Klick (Markieren) es an.
+    # Nicht fuer Installer: Ohne neues Fenster koennen sie keine Rechteabfrage ausloesen.
+    $(if ((Split-Path -Leaf $FilePath) -ieq 'winget.exe') { '  $sp.NoNewWindow = $true' } else { '' }),
     '  $p = Start-Process @sp',
     '  $null = $p.Handle   # sonst fehlt spaeter der Exit-Code',
     '  $p.WaitForExit()',
@@ -219,6 +222,18 @@ function Get-InteractiveUserName {
   try { $user = [string](Get-CimInstance Win32_ComputerSystem).UserName } catch { }
   if ([string]::IsNullOrEmpty($user)) { $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
   return $user
+}
+
+function Stop-LimitedUserProcess {
+  <# Beendet, was die geplante Aufgabe von Invoke-AsLimitedUser gestartet hat: Wrapper, winget, Installer. Immer VOR
+     Stop-ScheduledTask/Unregister-ScheduledTask: Die beenden hoechstens den Wrapper, danach sind seine Kinder verwaist und
+     nicht mehr zu finden - und ein uebriges winget blockiert jede weitere winget-Installation. Wirft nie. #>
+  param([Parameter(Mandatory)][string]$TaskName)
+  try {
+    $id = $TaskName -replace '^ReinstallScript-', ''
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*\limited-$id\run.ps1*" } |
+      ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+  } catch { }
 }
 
 function Invoke-AsLimitedUser {
@@ -247,7 +262,8 @@ function Invoke-AsLimitedUser {
 
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $wrapper)
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
+    # Priority 5 = normal. Vorgabe ist 7 (niedrig): Auf ausgelasteten PCs kaeme der Installer dann kaum dran
+    $settings = New-ScheduledTaskSettingsSet -Priority 5 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
     $registered = $true
     Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -262,16 +278,7 @@ function Invoke-AsLimitedUser {
         if ($txt -and [int]::TryParse($txt, [ref]$n)) { $result = @{ ExitCode = $n; TimedOut = $false }; break }
       }
       $now = [DateTime]::UtcNow
-      if ($now -gt $deadline) {
-        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
-        # Prozessbaum des Wrappers sicherheitshalber ebenfalls beenden
-        try {
-          Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*$id*" } |
-            ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
-        } catch { }
-        $result = @{ ExitCode = -1; TimedOut = $true }
-        break
-      }
+      if ($now -gt $deadline) { $result = @{ ExitCode = -1; TimedOut = $true }; break }   # beendet wird im finally
       # Aufgabe laeuft nicht mehr, aber es gibt keinen Exit-Code -> Wrapper ist gestorben
       $state = $null
       try { $state = (Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State } catch { }
@@ -286,7 +293,14 @@ function Invoke-AsLimitedUser {
   } catch {
     $result = @{ ExitCode = -1; TimedOut = $false; Error = $_.Exception.Message }
   } finally {
-    if ($registered) { try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { } }
+    if ($registered) {
+      # Zeitlimit oder Strg+C (dann gibt es noch kein Ergebnis): nichts darf weiterlaufen
+      if ($null -eq $result -or $result.TimedOut) {
+        Stop-LimitedUserProcess -TaskName $taskName
+        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
+      }
+      try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+    }
     try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
   }
   return $result

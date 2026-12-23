@@ -861,8 +861,9 @@ function Stop-EngineLimitedUserTasks {
   # Installationen als normaler Benutzer laufen als geplante Aufgabe 'ReinstallScript-<guid>' (Invoke-AsLimitedUser)
   try {
     foreach ($t in @(Get-ScheduledTask -TaskName 'ReinstallScript-*' -ErrorAction SilentlyContinue)) {
-      try { $t | Stop-ScheduledTask -ErrorAction SilentlyContinue } catch { }
-      try { $t | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+      Stop-LimitedUserProcess -TaskName $t.TaskName
+      try { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue } catch { }
+      try { Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     }
   } catch { }
 }
@@ -948,14 +949,20 @@ function Remove-EngineWorkDir {
 }
 
 function Remove-OldWorkDirs {
-  <# Reste eines abgewuergten Laufs (Fenster geschlossen, Neustart mittendrin) loeschen, geladene Installer sind oft mehrere GB
-     gross. Nur aufrufen, solange die Einzelinstanz-Sperre gehalten wird. Installiert gerade etwas, bleibt alles liegen: Der
-     Installer kann aus so einem Ordner laufen. Wirft nie. #>
+  <# Reste eines abgewuergten Laufs (Fenster geschlossen, Neustart mittendrin) loeschen: Arbeitsordner (geladene Installer sind
+     oft mehrere GB gross) und die geplante Aufgabe von Invoke-AsLimitedUser. Nur aufrufen, solange die Einzelinstanz-Sperre
+     gehalten wird. Installiert gerade etwas, bleibt alles liegen: Der Installer kann aus so einem Ordner laufen. Wirft nie. #>
   param([string]$Root = (Join-Path $env:TEMP 'ReinstallScript'))
   try {
     $old = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^(\d{8}_\d{6}|(limited|prereq)-[0-9a-f]{32})$' })
     if ($old.Count -eq 0 -or (Test-InstallerBusy)) { return }
+    $tasks = @(Get-ScheduledTask -TaskName 'ReinstallScript-*' -ErrorAction SilentlyContinue)
+    if (@($tasks | Where-Object { [string]$_.State -eq 'Running' }).Count) { return }
+    foreach ($t in $tasks) {
+      Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+      Write-Log -Message ('Rest eines früheren Laufs gelöscht: geplante Aufgabe {0}' -f $t.TaskName)
+    }
     foreach ($d in $old) {
       Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
       Write-Log -Message ('Rest eines früheren Laufs gelöscht: {0}' -f $d.FullName)

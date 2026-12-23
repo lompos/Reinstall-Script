@@ -224,6 +224,54 @@ Describe 'Get-InteractiveUserName' {
   }
 }
 
+Describe 'Invoke-AsLimitedUser: Priorität der geplanten Aufgabe' {
+  Mock Register-ScheduledTask { $script:TaskSettings = $Settings; throw 'Test: nichts eintragen' }
+  It 'normal: mit der Vorgabe von Windows (niedrig) dauert es auf ausgelasteten PCs dreimal so lange' {
+    (Invoke-AsLimitedUser -FilePath 'C:\gibt es nicht.exe').Error | Should Be 'Test: nichts eintragen'
+    $script:TaskSettings.Priority | Should Be 5
+  }
+}
+
+Describe 'Invoke-AsLimitedUser: Zeitlimit und Abbruch' {
+  # Attrappe der Aufgabenplanung: startet den Wrapper direkt und beendet beim Stoppen wie Windows nur ihn, nicht seine Kinder
+  $script:TaskProc = $null; $script:TaskAction = $null
+  Mock Register-ScheduledTask { $script:TaskAction = @($Action)[0] }
+  Mock Start-ScheduledTask { $script:TaskProc = Start-Process $script:TaskAction.Execute -ArgumentList $script:TaskAction.Arguments -WindowStyle Hidden -PassThru }
+  Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName; State = $(if ($script:TaskProc.HasExited) { 'Ready' } else { 'Running' }) } }
+  Mock Stop-ScheduledTask { if (-not $script:TaskProc.HasExited) { $script:TaskProc.Kill(); $script:TaskProc.WaitForExit() } }
+  Mock Unregister-ScheduledTask { }
+  function Get-Marked { param($Marker) @(Get-CimInstance Win32_Process -Filter "Name='waitfor.exe'" | Where-Object { $_.CommandLine -like "*$Marker*" }) }
+
+  It 'Zeitlimit: beendet auch winget und den Installer, nicht nur den Wrapper' {
+    $marker = 'LimitedTimeout' + $PID
+    $r = Invoke-AsLimitedUser -FilePath 'cmd.exe' -Arguments "/c waitfor.exe /T 60 $marker" -TimeoutSec 4
+    $r.TimedOut | Should Be $true
+    @(Get-Marked $marker).Count | Should Be 0   # sonst blockiert das übrige winget jede weitere winget-Installation
+  }
+  It 'Abbruch (Strg+C): ebenso' {
+    $marker = 'LimitedCancel' + $PID
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({
+        param($Lib, $Marker)
+        . $Lib
+        function Register-ScheduledTask { param($TaskName, $Action, $Principal, $Settings, [switch]$Force) $script:A = @($Action)[0] }
+        function Start-ScheduledTask { param($TaskName) $script:P = Start-Process $script:A.Execute -ArgumentList $script:A.Arguments -WindowStyle Hidden -PassThru }
+        function Get-ScheduledTask { param($TaskName) [pscustomobject]@{ TaskName = $TaskName; State = 'Running' } }
+        function Stop-ScheduledTask { param($TaskName) if (-not $script:P.HasExited) { $script:P.Kill(); $script:P.WaitForExit() } }
+        function Unregister-ScheduledTask { param($TaskName, $Confirm) }
+        Invoke-AsLimitedUser -FilePath 'cmd.exe' -Arguments "/c waitfor.exe /T 60 $Marker" -TimeoutSec 50
+      }).AddArgument((Resolve-Path "$PSScriptRoot\..\lib\Common.ps1").Path).AddArgument($marker)
+    try {
+      [void]$ps.BeginInvoke()
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      while (@(Get-Marked $marker).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 300 }
+      @(Get-Marked $marker).Count | Should Be 1
+      $ps.Stop()
+      @(Get-Marked $marker).Count | Should Be 0
+    } finally { $ps.Dispose(); Get-Marked $marker | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+  }
+}
+
 Describe 'New-LimitedUserWrapperScript (Invoke-AsLimitedUser, nur Skriptbau)' {
   It 'erzeugt syntaktisch gueltigen Code, auch bei Apostrophen in Pfaden' {
     $s = New-LimitedUserWrapperScript -FilePath "C:\Temp\O'Brien\setup.exe" -Arguments "/S /D='C:\a b'" -ExitCodeFile "C:\Temp\x'y\exit.txt"
@@ -240,6 +288,27 @@ Describe 'New-LimitedUserWrapperScript (Invoke-AsLimitedUser, nur Skriptbau)' {
     [IO.File]::WriteAllText($w, $s, (New-Object Text.UTF8Encoding $true))
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $w
     (Get-Content -LiteralPath $f -Raw).Trim() | Should Be '7'
+  }
+  It 'winget bekommt kein eigenes Fenster (ein Klick hinein hielte es an), Installer starten wie bisher' {
+    $dir = Join-Path $TestDrive 'fenster'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # Das "winget" schreibt auf, welche Prozesse an seiner Konsole hängen: Ohne eigenes Fenster ist der Wrapper dabei
+    [IO.File]::WriteAllText((Join-Path $dir 'konsole.ps1'), @'
+param($Out)
+$k = Add-Type -PassThru -Name K -Namespace T -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList(uint[] list, uint count);'
+$l = New-Object 'uint32[]' 50; $n = $k::GetConsoleProcessList($l, 50)
+[IO.File]::WriteAllText($Out, (@($l[0..($n - 1)]) -join ','))
+'@)
+    foreach ($name in 'winget.exe', 'setup.exe') {
+      $exe = Join-Path $dir $name; Copy-Item -LiteralPath "$env:windir\System32\cmd.exe" -Destination $exe
+      $out = Join-Path $dir ($name + '.txt'); $code = Join-Path $dir ($name + '.code')
+      $w = Join-Path $dir ($name + '.ps1')
+      $s = New-LimitedUserWrapperScript -FilePath $exe -Arguments ('/c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}\konsole.ps1" "{1}"' -f $dir, $out) -ExitCodeFile $code
+      [IO.File]::WriteAllText($w, $s, (New-Object Text.UTF8Encoding $true))
+      $p = Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $w) -WindowStyle Hidden -PassThru
+      $p.WaitForExit(60000) | Should Be $true
+      [IO.File]::ReadAllText($code) | Should Be '0'
+      (@([IO.File]::ReadAllText($out) -split ',') -contains [string]$p.Id) | Should Be ($name -eq 'winget.exe')
+    }
   }
   It 'wartet nur auf den Installer, nicht auf das Programm, das er am Ende startet (Discord, Riot Client)' {
     $f = Join-Path $TestDrive 'code2.txt'
