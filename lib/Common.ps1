@@ -226,8 +226,8 @@ function Get-InteractiveUserName {
 
 function Stop-LimitedUserProcess {
   <# Beendet, was die geplante Aufgabe von Invoke-AsLimitedUser gestartet hat: Wrapper, winget, Installer. Immer VOR
-     Stop-ScheduledTask/Unregister-ScheduledTask: Die beenden hoechstens den Wrapper, danach sind seine Kinder verwaist und
-     nicht mehr zu finden - und ein uebriges winget blockiert jede weitere winget-Installation. Wirft nie. #>
+     Stop-ScheduledTask/Unregister-ScheduledTask: Auf Windows 11 (winget 1.30) beendet das nur den Wrapper, danach sind
+     seine Kinder verwaist und nicht mehr zu finden - und ein uebriges winget laesst jedes weitere "winget install" warten. Wirft nie. #>
   param([Parameter(Mandatory)][string]$TaskName)
   try {
     $id = $TaskName -replace '^ReinstallScript-', ''

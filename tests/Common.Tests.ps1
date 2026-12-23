@@ -233,7 +233,7 @@ Describe 'Invoke-AsLimitedUser: Priorität der geplanten Aufgabe' {
 }
 
 Describe 'Invoke-AsLimitedUser: Zeitlimit und Abbruch' {
-  # Attrappe der Aufgabenplanung: startet den Wrapper direkt und beendet beim Stoppen wie Windows nur ihn, nicht seine Kinder
+  # Attrappe der Aufgabenplanung: startet den Wrapper direkt und beendet beim Stoppen nur ihn, nicht seine Kinder (so Windows 11 bei winget)
   $script:TaskProc = $null; $script:TaskAction = $null
   Mock Register-ScheduledTask { $script:TaskAction = @($Action)[0] }
   Mock Start-ScheduledTask { $script:TaskProc = Start-Process $script:TaskAction.Execute -ArgumentList $script:TaskAction.Arguments -WindowStyle Hidden -PassThru }

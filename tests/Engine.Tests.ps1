@@ -1444,7 +1444,7 @@ Describe 'Stop-EngineLimitedUserTasks (Strg+C während einer Installation als no
     $script:Wrapper = Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}\run.ps1"' -f $dir) -WindowStyle Hidden -PassThru
     $script:StopTask = [pscustomobject]@{ TaskName = 'ReinstallScript-' + $id }; $script:Unregistered = @()
     Mock Get-ScheduledTask { $script:StopTask }
-    Mock Stop-ScheduledTask { if (-not $script:Wrapper.HasExited) { $script:Wrapper.Kill(); $script:Wrapper.WaitForExit() } }   # wie Windows: nur der Wrapper
+    Mock Stop-ScheduledTask { if (-not $script:Wrapper.HasExited) { $script:Wrapper.Kill(); $script:Wrapper.WaitForExit() } }   # wie Windows 11 bei winget: nur der Wrapper
     Mock Unregister-ScheduledTask { $script:Unregistered += $TaskName }
     $find = { @(Get-CimInstance Win32_Process -Filter "Name='waitfor.exe'" | Where-Object { $_.CommandLine -like "*$marker*" }) }
     try {
