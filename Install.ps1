@@ -483,6 +483,19 @@ function Restore-ConsoleQuickEdit {
   } catch { }
 }
 
+function Set-RunPriority {
+  <# Prioritaet dieses Prozesses. Mit etwas Vorrang kommen Anzeige, Strg+C und Nachruecken auch dann dran, wenn mehrere
+     Installer einen PC mit wenigen Kernen voll auslasten. Gestartete Programme erben AboveNormal nicht, sie laufen normal.
+     Rueckgabe: die bisherige Prioritaet, $null bei Fehlern. Wirft nie. #>
+  param([Parameter(Mandatory)][string]$Class)
+  try {
+    $p = [Diagnostics.Process]::GetCurrentProcess()
+    $old = [string]$p.PriorityClass
+    $p.PriorityClass = $Class
+    return $old
+  } catch { return $null }
+}
+
 function Set-KeepAwake {
   <# Solange das Script laeuft, soll der PC nicht in den Energiesparmodus gehen (Laden und Installieren verhindern das nicht).
      Gilt nur fuer diesen Prozess, an den Energieeinstellungen aendert sich nichts. Rueckgabe: $true bei Erfolg. Wirft nie. #>
@@ -850,6 +863,7 @@ function Invoke-InstallRun {
   }
   if (-not $DryRun) { Remove-OldWorkDirs }   # vor der Pruefung des freien Speicherplatzes
   if (-not $DryRun -and -not (Set-KeepAwake -On $true)) { Write-Log -Level Warn -Message 'Energiesparmodus lässt sich nicht verhindern' }
+  $oldPriority = Set-RunPriority -Class 'AboveNormal'
   $aborted = $false; $abortReason = ''; $programsStarted = $false; $rebootPending = $false
   $screenOn = $false; $ctrlCSet = $false; $prevCtrlC = $false
   try {
@@ -885,6 +899,7 @@ function Invoke-InstallRun {
   } finally {
     $Script:MainTick = $null
     if (-not $DryRun) { [void](Set-KeepAwake -On $false) }
+    if ($oldPriority) { [void](Set-RunPriority -Class $oldPriority) }
     $cancelled = [bool]$state.Cancel
     try { Stop-Engine -State $state } catch { Write-Log -Level Error -Message ('Stop-Engine: ' + $_.Exception.Message) }
     if ($screenOn) { Restore-Screen }

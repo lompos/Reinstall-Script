@@ -5,6 +5,7 @@ $Script:ScreenCache     = @{}   # Zeilenindex -> @{ Text; Color }
 $Script:ScreenSig       = ''    # letzte Fenstergroesse (Breite x Hoehe)
 $Script:ScreenTop       = -1    # letzte [Console]::WindowTop
 $Script:ScreenLastCount = 0     # Anzahl Zeilen des letzten Bildes
+$Script:ScreenApi       = $null # Initialize-ScreenApi: $true/$false, $null = noch nicht versucht
 
 $Script:StatusColors = @{
   'Wartend'              = [ConsoleColor]::Gray
@@ -166,6 +167,72 @@ function Get-ScreenLines {
 
 # ---------------------------------------------------------------- Konsole
 
+function Initialize-ScreenApi {
+  # Konsolenfunktionen, die das Fenster in einem Aufruf abfragen und viele Zeilen in einem Aufruf schreiben (Add-Type,
+  # einmal je Prozess). Rueckgabe: $true, wenn sie da sind - sonst zeichnet Write-Screen Zeile fuer Zeile. Wirft nie.
+  if ($null -ne $Script:ScreenApi) { return $Script:ScreenApi }
+  $Script:ScreenApi = $false
+  try {
+    if (-not ('ReinstallScript.Screen' -as [type])) {
+      Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace ReinstallScript {
+  public static class Screen {
+    [StructLayout(LayoutKind.Sequential)] struct Coord { public short X; public short Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public short Left; public short Top; public short Right; public short Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct Info { public Coord Size; public Coord Cursor; public ushort Attributes; public Rect Window; public Coord Max; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Cell { public char Char; public ushort Attributes; }
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr console, out Info info);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool WriteConsoleOutputW(IntPtr console, [In] Cell[] cells, Coord size, Coord from, ref Rect to);
+
+    // Breite, Hoehe, oberste Zeile und Farben des Fensters; null ohne echte Konsole
+    public static int[] GetWindow() {
+      Info i;
+      if (!GetConsoleScreenBufferInfo(GetStdHandle(-11), out i)) return null;
+      return new int[] { i.Window.Right - i.Window.Left + 1, i.Window.Bottom - i.Window.Top + 1, i.Window.Top, i.Attributes };
+    }
+    // Schreibt alle Zeilen ab Zeile top auf einmal, jede in ihrer Farbe, auf dem Hintergrund aus attributes
+    public static bool WriteRows(int top, string[] rows, int[] colors, int attributes) {
+      int width = rows[0].Length;
+      Cell[] cells = new Cell[width * rows.Length];
+      for (int r = 0; r < rows.Length; r++) {
+        for (int c = 0; c < width; c++) {
+          cells[r * width + c].Char = c < rows[r].Length ? rows[r][c] : ' ';
+          cells[r * width + c].Attributes = (ushort)((attributes & 0xF0) | colors[r]);
+        }
+      }
+      Coord size; size.X = (short)width; size.Y = (short)rows.Length;
+      Coord from; from.X = 0; from.Y = 0;
+      Rect to; to.Left = 0; to.Top = (short)top; to.Right = (short)(width - 1); to.Bottom = (short)(top + rows.Length - 1);
+      return WriteConsoleOutputW(GetStdHandle(-11), cells, size, from, ref to);
+    }
+  }
+}
+'@
+    }
+    $Script:ScreenApi = $true
+  } catch { }
+  return $Script:ScreenApi
+}
+
+function Get-ScreenWindow {
+  # Groesse, oberste Zeile und Farben des Konsolenfensters. Wirft ohne echte Konsole.
+  if (Initialize-ScreenApi) {
+    $i = [ReinstallScript.Screen]::GetWindow()
+    if ($null -ne $i) { return @{ Width = $i[0]; Height = $i[1]; Top = $i[2]; Attributes = $i[3] } }
+  }
+  return @{ Width = [Console]::WindowWidth; Height = [Console]::WindowHeight; Top = [Console]::WindowTop; Attributes = 0 }
+}
+
+function Write-ScreenBlock {
+  # Schreibt aufeinanderfolgende Zeilen in einem Aufruf. $false: ging nicht, dann Zeile fuer Zeile (Write-Screen).
+  param([int]$Top, [string[]]$Rows, [ConsoleColor[]]$Colors, [int]$Attributes)
+  if (-not (Initialize-ScreenApi)) { return $false }
+  return [ReinstallScript.Screen]::WriteRows($Top, $Rows, [int[]]$Colors, $Attributes)
+}
+
 function Initialize-Screen {
   try { [Console]::CursorVisible = $false } catch { }
   try { Clear-Host } catch { }
@@ -188,34 +255,45 @@ function Restore-Screen {
 function Write-Screen {
   <# Zeichnet das Bild flackerfrei: nur geaenderte Zeilen (Text oder Farbe) werden neu geschrieben, jede Zeile wird auf
      Fensterbreite-1 aufgefuellt (so wird die letzte Spalte nie beschrieben -> kein Umbruch), die letzte Fensterzeile
-     bleibt frei. Fenstergroesse kann sich aendern -> alles in try/catch, nie eine Exception nach aussen. #>
+     bleibt frei. Fenstergroesse kann sich aendern -> alles in try/catch, nie eine Exception nach aussen.
+     Ein Bild = ein Schreibaufruf: Auf voll ausgelasteten PCs wartet jeder Konsolenaufruf, Zeile fuer Zeile stand die
+     Anzeige so bis zu 24 s still. #>
   param([string]$Header, [hashtable[]]$PrereqRows, [hashtable[]]$Items)
   $oldFg = $null
   try {
-    $w = [Math]::Max(10, [Console]::WindowWidth - 1)
-    $h = [Console]::WindowHeight
+    $win = Get-ScreenWindow
+    $w = [Math]::Max(10, $win.Width - 1)
+    $h = $win.Height
     $sig = '{0}x{1}' -f $w, $h
     if ($sig -ne $Script:ScreenSig) {
       if ($Script:ScreenSig -ne '') { Clear-Host }   # Groesse geaendert: Reste im alten Layout entfernen
       $Script:ScreenCache = @{}
       $Script:ScreenSig = $sig
     }
-    $top = [Console]::WindowTop
+    $top = $win.Top
     if ($top -ne $Script:ScreenTop) { $Script:ScreenCache = @{}; $Script:ScreenTop = $top }
 
     $lines = @(Get-ScreenLines -Header $Header -PrereqRows $PrereqRows -Items $Items -Width $w -Height $h)
-    $count = [Math]::Max($lines.Count, $Script:ScreenLastCount)
-    $oldFg = [Console]::ForegroundColor
-    for ($i = 0; $i -lt $count; $i++) {
-      if ($i -ge ($h - 1)) { break }   # letzte Fensterzeile nie beschreiben
-      if ($i -lt $lines.Count) { $text = $lines[$i].Text.PadRight($w); $color = $lines[$i].Color }
-      else { $text = ''.PadRight($w); $color = [ConsoleColor]::Gray }
-      $c = $Script:ScreenCache[$i]
-      if ($c -and $c.Text -eq $text -and $c.Color -eq $color) { continue }
-      [Console]::SetCursorPosition(0, $top + $i)
-      [Console]::ForegroundColor = $color
-      [Console]::Write($text)
-      $Script:ScreenCache[$i] = @{ Text = $text; Color = $color }
+    $count = [Math]::Min([Math]::Max($lines.Count, $Script:ScreenLastCount), $h - 1)   # letzte Fensterzeile nie beschreiben
+    $new = @{}
+    $changed = @(for ($i = 0; $i -lt $count; $i++) {
+        if ($i -lt $lines.Count) { $text = $lines[$i].Text.PadRight($w); $color = $lines[$i].Color }
+        else { $text = ''.PadRight($w); $color = [ConsoleColor]::Gray }
+        $new[$i] = @{ Text = $text; Color = $color }
+        $c = $Script:ScreenCache[$i]
+        if (-not $c -or $c.Text -cne $text -or $c.Color -ne $color) { $i }
+      })
+    if ($changed.Count) {
+      $part = @($changed[0]..$changed[-1] | ForEach-Object { $new[$_] })
+      if (-not (Write-ScreenBlock -Top ($top + $changed[0]) -Rows @($part | ForEach-Object { $_.Text }) -Colors @($part | ForEach-Object { $_.Color }) -Attributes $win.Attributes)) {
+        $oldFg = [Console]::ForegroundColor
+        foreach ($i in $changed) {
+          [Console]::SetCursorPosition(0, $top + $i)
+          [Console]::ForegroundColor = $new[$i].Color
+          [Console]::Write($new[$i].Text)
+        }
+      }
+      foreach ($i in $changed) { $Script:ScreenCache[$i] = $new[$i] }
     }
     $Script:ScreenLastCount = $lines.Count
   } catch {

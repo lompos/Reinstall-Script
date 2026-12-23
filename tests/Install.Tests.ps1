@@ -144,6 +144,21 @@ Describe 'Show-InstallScreen: Voraussetzungen nach Phase 0 nur noch kurz' {
   }
 }
 
+Describe 'Set-RunPriority (Anzeige, Strg+C und Nachrücken auch bei voll ausgelasteter CPU)' {
+  It 'etwas Vorrang für diesen Prozess, gestartete Programme laufen normal' {
+    $p = [Diagnostics.Process]::GetCurrentProcess()
+    $before = $p.PriorityClass
+    try {
+      $p.PriorityClass = 'Normal'
+      Set-RunPriority -Class 'AboveNormal' | Should Be 'Normal'   # der alte Wert, um ihn am Ende zurückzustellen
+      $p.Refresh(); $p.PriorityClass | Should Be 'AboveNormal'
+      & powershell.exe -NoProfile -Command '[string](Get-Process -Id $PID).PriorityClass' | Should Be 'Normal'
+      Set-RunPriority -Class 'Normal' | Should Be 'AboveNormal'
+      $p.Refresh(); $p.PriorityClass | Should Be 'Normal'
+    } finally { $p.PriorityClass = $before }
+  }
+}
+
 Describe 'Set-KeepAwake (kein Energiesparmodus während des Laufs)' {
   It 'setzt und löscht die Anforderung (nur für diesen Prozess)' {
     Set-KeepAwake -On $true | Should Be $true
@@ -952,6 +967,7 @@ function Get-InstalledInventory {
   param($WingetPath, $ChocoPath, $ToolTimeoutSec)
   $Script:InstallCtx.State.Cancel = $true; $tick = & $Script:MainTick; $Script:InstallCtx.State.Cancel = $false
   Write-Host ('TICK=' + $tick)
+  Write-Host ('PRIO=' + [Diagnostics.Process]::GetCurrentProcess().PriorityClass)
   $ids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   [void]$ids.Add('7zip.7zip')
   [pscustomobject]@{ WingetIds = $ids; ArpNames = [string[]]@(); AppxNames = [string[]]@(); ChocoIds = (New-Object 'Collections.Generic.HashSet[string]') }
@@ -983,6 +999,10 @@ function Test-InstallerBusy { return $null }
   It 'lange Schritte im Hauptthread merken einen Abbruch (MainTick ist gesetzt)' {
     if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
     $r.Output | Should Match 'TICK=True'
+  }
+  It 'läuft mit etwas Vorrang' {
+    if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
+    $r.Output | Should Match 'PRIO=AboveNormal'
   }
   It 'schreibt das Log in den Script-Ordner und keine Fehlerliste' {
     if ($script:MutexTaken) { Set-TestInconclusive $script:MutexMsg; return }
