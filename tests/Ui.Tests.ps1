@@ -421,7 +421,8 @@ try {
     New-Item2 'Hand' 'Manuell nötig' 100 'Seite öffnen'
   )
   $pre = @(@{ Name = 'Neustart'; Status = 'Manuell nötig'; Message = 'ausstehend' })
-  $head = @{ Title = 'Bild 1'; Done = 3; Total = 7; Failed = 2; Elapsed = [TimeSpan]::FromSeconds(62); Note = 'DryRun' }
+  $head = @{ Title = 'Bild 1'; Done = 3; Total = 7; Failed = 2; Elapsed = [TimeSpan]::FromSeconds(62); Note = 'DryRun · Test' }
+  if ($Mode -eq 'zeilenweise') { [Console]::WindowWidth = 100 }   # nicht überall ist das Fenster 120 breit
   Initialize-Screen
   if (-not [ReinstallScript.Screen2]::GetFontName()) { throw 'Schriftname nicht lesbar' }
   $Script:ScreenRaster = $false

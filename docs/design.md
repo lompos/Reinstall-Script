@@ -73,4 +73,8 @@ Alle 3–6 Monate wird der PC neu aufgesetzt. Per Doppelklick auf `Start.bat` ri
   - Windows 11 (ARM64, 8 statt 20 Minuten Zeitlimit): 38 installiert, 5 schon da, Discord nicht (sein Installer zeigt ein Fehlerfenster), 63 Minuten. Ein zweiter Lauf (`-DryRun`) erkannte alle 43 als installiert. Die Anzeige stand dabei bis zu 20 s still.
   - Eigener Benutzer mit Rechteabfrage, kurze Liste: alles installiert, je Lauf eine Rechteabfrage kurz nach Discord (einmal nachweislich Discords eigener Helfer, einmal Quelle nicht erfasst).
   - Störungen: kein Internet, falsche Uhr, gesperrte Hosts, kaputte Paketquelle, abgewürgter Lauf, Strg+C.
-- Nicht getestet: Windows 10, Windows 11 auf x64, VALORANT/Vanguard.
+- Auswahlfenster und neue Anzeige, 2026-12-23, bewusst nur zwei kurze Läufe aus der entpackten ZIP:
+  - Windows Server 2025 im Windows Terminal, Bildschirm 1024x768: Fenster kommt nach vorn, X installiert nichts, Auswahl von sieben Programmen in 1,5 Minuten installiert.
+  - Windows Server 2022 ohne winget in der klassischen Konsole: winget selbst eingerichtet, kurze Liste installiert. Auswahl in der Konsole bei gesperrtem Fenster (`-DryRun`).
+  - Anzeige: Ein Bild aufzubauen dauert etwa 3 ms statt 14 ms. Längster Stillstand 4,7 s beim Installieren, 7,5 s bei der Konsolenauswahl.
+- Nicht getestet: Windows 10, Windows 11 auf x64, VALORANT/Vanguard, die ganze Liste und die Gesamtdauer mit der neuen Version.

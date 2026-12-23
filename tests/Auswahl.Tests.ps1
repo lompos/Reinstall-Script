@@ -181,7 +181,7 @@ Describe 'Auswahl: Fenster, Namen und Layout' {
     foreach ($wp in @($body.Children | Where-Object { $_ -is [System.Windows.Controls.WrapPanel] })) { $sum += $wp.Children.Count }
     $sum | Should Be 45
   }
-  foreach ($case in @(@(1000, 800, 3), @(620, 470, 2), @(400, 300, 1))) {
+  foreach ($case in @(@(1000, 800, 3), @(920, 600, 3), @(620, 470, 2), @(400, 300, 1))) {
     It ('Breite {0}: {2} Spalten, Knöpfe sichtbar, kein waagrechtes Scrollen' -f $case) -TestCases @(@{ W = $case[0]; H = $case[1]; Cols = $case[2] }) {
       param($W, $H, $Cols)
       $s = New-SelectionWindow -Entries (Get-RealEntries -InstalledEvery 6)

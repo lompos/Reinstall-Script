@@ -182,12 +182,11 @@ function New-SelectionWindow {
     $box.Add_Unchecked({ Update-SelectionState -State $this.Tag })
   }
 
-  # Spalten sind 310 breit. Passt nur eine, aber zwei etwas schmalere (ab 270), dann zwei.
+  # Spalten sind höchstens 310 breit und schrumpfen bis 270, wenn dadurch eine mehr passt (kleine Bildschirme).
   $body.Add_SizeChanged({
       $avail = $this.ActualWidth
-      $width = 310
-      if ($avail -lt 620 -and $avail -ge 540) { $width = [Math]::Floor($avail / 2) }
-      elseif ($avail -lt 310) { $width = [Math]::Max(100, [Math]::Floor($avail)) }
+      $count = [Math]::Max(1, [Math]::Floor($avail / 270))
+      $width = [Math]::Max(100, [Math]::Min(310, [Math]::Floor($avail / $count)))
       foreach ($child in $this.Children) {
         if ($child -is [System.Windows.Controls.WrapPanel] -and $child.ItemWidth -ne $width) { $child.ItemWidth = $width }
       }
