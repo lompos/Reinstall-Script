@@ -1,20 +1,26 @@
 ﻿Reinstall-Script – Programme auf einem frischen Windows automatisch installieren
 ================================================================================
 
-1. Im Browser bei GitHub anmelden und die Release-ZIP herunterladen
+1. Die Release-ZIP von GitHub herunterladen, eine Anmeldung ist nicht nötig
    (Reinstall-Script-<Version>.zip unter "Releases" > "Assets").
 
 2. ZIP entpacken: Rechtsklick auf die Datei > "Alle extrahieren".
    Nicht direkt aus der ZIP heraus starten und nicht von einem Netzlaufwerk,
    sondern von der Festplatte (z. B. vom Desktop).
 
-3. Optional: programme.txt anpassen (eine Programm-ID pro Zeile; Kommentare
-   beginnen mit #). Standardmäßig wird die mitgelieferte Liste installiert.
-
-4. Start.bat doppelklicken.
+3. Start.bat doppelklicken.
    - Meldet Windows "Der Computer wurde durch Windows geschützt": auf
      "Weitere Informationen" klicken, dann "Trotzdem ausführen".
    - Die Administrator-Abfrage mit "Ja" bestätigen.
+   - Das Script prüft erst die Voraussetzungen. Fehlt winget, richtet es das
+     dabei ein.
+
+4. Im Fenster auswählen, was installiert werden soll.
+   - Zu Beginn ist alles angehakt. Haken weg, wo du etwas nicht brauchst.
+     Was schon installiert ist, ist grau.
+   - "Installieren" startet, "Abbrechen" oder das X beendet das Script, ohne
+     ein Programm zu installieren.
+   - Lässt sich das Fenster nicht öffnen, fragt das Script in der Konsole.
    - Danach läuft alles von allein. Der PC geht so lange nicht in den
      Energiesparmodus. Abbrechen: Strg+C.
    - Zeigt ein Installer trotzdem ein eigenes Fenster, einfach beantworten oder
@@ -23,7 +29,8 @@
 
 5. Am Ende die Zusammenfassung lesen und den Rechner bei Bedarf neu starten.
    Was nicht geklappt hat, wurde am Ende schon automatisch noch einmal
-   versucht. Der Rest steht in Programme_fehlgeschlagen.txt.
+   versucht. Der Rest steht in Programme_fehlgeschlagen.txt. Grafik-, Chipsatz-
+   und Audiotreiber musst du selbst installieren, die Hinweise stehen dabei.
 
 Weitere Möglichkeiten
 ---------------------
@@ -33,8 +40,14 @@ und Enter drücken. Dann eingeben:
    Nur die fehlgeschlagenen Programme noch einmal versuchen:
        Start.bat -ListFile Programme_fehlgeschlagen.txt
 
-   Nur zeigen, was passieren würde, ohne etwas zu ändern:
+   Nur zeigen, was passieren würde, ohne etwas zu ändern (mit Fenster):
        Start.bat -DryRun
+
+   Ohne Fenster und ohne Rückfrage die ganze Liste installieren:
+       Start.bat -NoGui
+
+Die Programmliste dauerhaft ändern: lib\Programme.ps1 mit dem Editor öffnen.
+Eine Zeile ist ein Programm. Wie es geht, steht oben in der Datei.
 
 Protokolle liegen im Ordner "logs". Lässt sich in den Ordner nicht schreiben
 (z. B. schreibgeschützter USB-Stick), liegen Protokolle und Fehlerliste unter

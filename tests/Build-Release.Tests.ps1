@@ -20,7 +20,8 @@ function New-ReleaseFixture {
     [IO.File]::WriteAllText((Join-Path $Root 'tools\x.ps1'), "# tool`r`n", $bom)
     [IO.File]::WriteAllText((Join-Path $Root '.github\workflows\x.yml'), "a: b`n")
     [IO.File]::WriteAllText((Join-Path $Root 'logs\x.log'), "log`n")
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'programme.txt') -Destination (Join-Path $Root 'programme.txt')
+    [IO.File]::WriteAllText((Join-Path $Root 'lib\Programme.ps1'), "# programme`r`n", $bom)
+    [IO.File]::WriteAllText((Join-Path $Root 'lib\Auswahl.ps1'), "# auswahl`r`n", $bom)
 }
 
 function Get-ZipEntryBytes {
@@ -65,7 +66,7 @@ Describe 'Build-Release' {
     It 'verwendet keine Backslashes in Eintragsnamen' {
         @($names | Where-Object { $_.Contains('\') }).Count | Should Be 0
     }
-    foreach ($n in 'Start.bat','Install.ps1','programme.txt','LIESMICH.txt','VERSION.txt','lib/Engine.ps1','lib/Common.ps1') {
+    foreach ($n in 'Start.bat','Install.ps1','LIESMICH.txt','VERSION.txt','lib/Engine.ps1','lib/Common.ps1','lib/Programme.ps1','lib/Auswahl.ps1') {
         It "enthaelt $n" {
             ($names -contains "Reinstall-Script/$n") | Should Be $true
         }
@@ -88,10 +89,15 @@ Describe 'Build-Release' {
         $t.Replace("`r`n", '').Contains("`n") | Should Be $false
         $b[0] | Should Be 0xEF; $b[1] | Should Be 0xBB; $b[2] | Should Be 0xBF
     }
-    It 'programme.txt ist byte-genau identisch (SHA256)' {
-        $b = Get-ZipEntryBytes $zip 'Reinstall-Script/programme.txt'
-        $real = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'programme.txt'))
-        (Get-Sha256 $b) | Should Be (Get-Sha256 $real)
+    It 'der echte Bau enthält jede Datei, die Install.ps1 verlangt, und keine programme.txt' {
+        $real = & $script -Version 9.9.7 -OutDir (Join-Path $TestDrive 'out3')
+        $za = [IO.Compression.ZipFile]::OpenRead($real)
+        $n = @($za.Entries | ForEach-Object { $_.FullName }); $za.Dispose()
+        $m = [regex]::Match([IO.File]::ReadAllText((Join-Path $repoRoot 'Install.ps1')), 'InstallLibNames = @\(([^)]+)\)')
+        $libs = @([regex]::Matches($m.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        ($libs.Count -ge 9) | Should Be $true
+        foreach ($l in $libs) { ($n -contains "Reinstall-Script/lib/$l") | Should Be $true }
+        @($n | Where-Object { $_ -match 'programme\.txt$' }).Count | Should Be 0
     }
     It '.ps1-Dateien sind byte-genau kopiert (BOM bleibt)' {
         $b = Get-ZipEntryBytes $zip 'Reinstall-Script/lib/Engine.ps1'
